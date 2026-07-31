@@ -1,0 +1,44 @@
+# Visual Studio and MSBuild
+.vs/
+*.VC.db
+*.VC.opendb
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+ipch/
+[Dd]ebug/
+[Rr]elease/
+x64/
+
+# Repository-generated output
+build/obj/
+build/x64/
+build/*.log
+packages/
+
+# Recreated by scripts/bootstrap-dependencies.ps1 from SHA-256-pinned
+# upstream archives. Keep vendor/THIRD_PARTY_NOTICES.md under version control.
+vendor/foobar2000-sdk/
+vendor/wtl-10.1.0/
+vendor/.downloads/
+
+# Native compiler output
+*.obj
+*.pch
+*.pdb
+*.ilk
+*.idb
+*.iobj
+*.ipdb
+*.tlog
+*.lastbuildstate
+*.exp
+*.lib
+
+# OS/editor noise
+Thumbs.db
+Desktop.ini
+.DS_Store
+.idea/
+.vscode/

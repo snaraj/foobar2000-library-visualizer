@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!--
+    The foobar2000 SDK projects replace AdditionalIncludeDirectories instead
+    of inheriting earlier item definitions. Directory.Build.targets is loaded
+    after each project, so the bundled WTL include path is appended reliably
+    to the component and every referenced SDK project.
+  -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)vendor\wtl-10.1.0\lib\native\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

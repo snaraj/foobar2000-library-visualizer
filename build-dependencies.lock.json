@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "dependencies": [
+    {
+      "id": "foobar2000-sdk",
+      "version": "2025-03-07",
+      "uri": "https://www.foobar2000.org/downloads/SDK-2025-03-07.7z",
+      "archiveFileName": "SDK-2025-03-07.7z",
+      "sha256": "CCDA3C5840E66E0E28A7E4FE36407C4E78581AA30C40C362A188FCBAAE799A3E",
+      "installDirectory": "foobar2000-sdk",
+      "requiredFiles": [
+        "foobar2000\\SDK\\foobar2000_SDK.vcxproj",
+        "foobar2000\\shared\\shared-x64.lib",
+        "sdk-license.txt"
+      ]
+    },
+    {
+      "id": "wtl",
+      "version": "10.1.0",
+      "uri": "https://www.nuget.org/api/v2/package/wtl/10.1.0",
+      "archiveFileName": "wtl.10.1.0.nupkg",
+      "sha256": "28AABECF3F32CA6299E94F3D41043058114D8C341E47B3D9117DFE95DA6AF37D",
+      "installDirectory": "wtl-10.1.0",
+      "requiredFiles": [
+        "lib\\native\\include\\atlapp.h",
+        "wtl.nuspec"
+      ]
+    }
+  ]
+}

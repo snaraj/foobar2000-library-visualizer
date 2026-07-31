@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{087446F9-FE6D-4BC5-BCA3-4D24A3F73A41}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>foo_library_visualizer</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'" Label="Configuration">
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <WholeProgramOptimization>true</WholeProgramOptimization>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\..\build\Component.Common.props" />
+  <PropertyGroup>
+    <TargetName>foo_library_visualizer</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <AdditionalDependencies>d2d1.lib;dwrite.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;ole32.lib;shell32.lib;shlwapi.lib;windowscodecs.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+    <Link>
+      <AdditionalOptions>/PDBALTPATH:%_PDB% %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="library_visualizer_panel.cpp" />
+    <ClCompile Include="album_art_backdrop_runtime.cpp" />
+    <ClCompile Include="artwork_cache_runtime.cpp" />
+    <ClCompile Include="background_media.cpp" />
+    <ClCompile Include="background_raster_cache.cpp" />
+    <ClCompile Include="library_runtime_model.cpp" />
+    <ClCompile Include="component.cpp" />
+    <ClCompile Include="pch.cpp" />
+    <ClCompile Include="..\shared\animated_gif.cpp" />
+    <ClCompile Include="..\shared\library_model.cpp" />
+    <ClCompile Include="..\shared\library_projection_model.cpp" />
+    <ClCompile Include="..\shared\media_file_io.cpp" />
+    <ClCompile Include="..\shared\gpu_render_bridge.cpp" />
+    <ClCompile Include="..\shared\gpu_scene_resources.cpp" />
+    <ClInclude Include="artwork_cache_runtime.h" />
+    <ClInclude Include="album_art_backdrop_runtime.h" />
+    <ClInclude Include="background_media.h" />
+    <ClInclude Include="background_media_types.h" />
+    <ClInclude Include="background_raster_cache.h" />
+    <ClInclude Include="library_runtime_model.h" />
+    <ClInclude Include="pch.h" />
+    <ClInclude Include="..\shared\artwork_cache_policy.h" />
+    <ClInclude Include="..\shared\album_art_backdrop_policy.h" />
+    <ClInclude Include="..\shared\async_delivery_policy.h" />
+    <ClInclude Include="..\shared\artwork_frame_style.h" />
+    <ClInclude Include="..\shared\library_artwork_size_policy.h" />
+    <ClInclude Include="..\shared\animated_gif.h" />
+    <ClInclude Include="..\shared\component_identity.h" />
+    <ClInclude Include="..\shared\library_layout_policy.h" />
+    <ClInclude Include="..\shared\library_paint_policy.h" />
+    <ClInclude Include="..\shared\library_projection_model.h" />
+    <ClInclude Include="..\shared\raster_animation_pacing_policy.h" />
+    <ClInclude Include="..\shared\library_interaction_performance_policy.h" />
+    <ClInclude Include="..\shared\library_menu_policy.h" />
+    <ClInclude Include="..\shared\library_numeric_policy.h" />
+    <ClInclude Include="..\shared\library_runtime_policy.h" />
+    <ClInclude Include="..\shared\library_stage_policy.h" />
+    <ClInclude Include="..\shared\library_ui_text.h" />
+    <ClInclude Include="..\shared\library_visual_style.h" />
+    <ClInclude Include="..\shared\selection_handoff_policy.h" />
+    <ClInclude Include="..\shared\library_types.h" />
+    <ClInclude Include="..\shared\library_configuration.h" />
+    <ClInclude Include="..\shared\library_configuration_codec.h" />
+    <ClInclude Include="..\shared\library_configuration_effect_policy.h" />
+    <ClInclude Include="..\shared\console_diagnostics_policy.h" />
+    <ClInclude Include="..\shared\gpu_artwork_frame_index.h" />
+    <ClInclude Include="..\shared\gpu_render_bridge.h" />
+    <ClInclude Include="..\shared\gpu_scene_resources.h" />
+    <ClInclude Include="..\shared\library_background_policy.h" />
+    <ClInclude Include="..\shared\library_drilldown_policy.h" />
+    <ClInclude Include="..\shared\library_model.h" />
+    <ClInclude Include="..\shared\media_file_io.h" />
+    <ClInclude Include="..\shared\virtualization_policy.h" />
+    <ClInclude Include="..\shared\render_mode_state.h" />
+    <ClInclude Include="..\shared\resource_policy.h" />
+    <ClInclude Include="..\shared\runtime_safety.h" />
+    <ClInclude Include="..\shared\runtime_track_index.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>
