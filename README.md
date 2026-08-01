@@ -509,6 +509,7 @@ Requirements:
 - Visual Studio 2022 Build Tools or Visual Studio 2022
 - MSVC v143 x64 tools, C++ ATL, and a Windows SDK
 - PowerShell 5.1 or newer
+- 7-Zip 19 or newer for the pinned SDK and WTL archives
 - `tar` on `PATH` for package auditing (Windows 10/11 normally supplies it)
 
 `build-dependencies.lock.json` pins the exact foobar2000 SDK and WTL archives,
@@ -552,8 +553,13 @@ are deterministic acceptance gates. A profile can be replayed directly with
 --performance-profile maximum-realistic` (or `lightweight-static` /
 `human-burst`); pass/fail does not depend on a wall-clock benchmark.
 
+Normal branch and pull-request builds retain the audited package as a
+short-lived Actions artifact. Pushing a tested `v0.x.y` tag whose value matches
+the component declaration performs a fresh build and audit, then publishes the
+`.fb2k-component` and `SHA256SUMS.txt` as permanent GitHub Release assets.
+
 See [PUBLISHING.md](PUBLISHING.md) for the dependency, CI, versioning, and
-future GitHub release policy.
+GitHub release policy.
 
 ## License
 
