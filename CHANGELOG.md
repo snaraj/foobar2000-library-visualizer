@@ -17,6 +17,10 @@
   production media probes. The representative 4K/120 hardware profile reported
   zero missed synthetic frames, about 0.94 ms p95 presentation, and zero
   post-warm-up bitmap uploads or resource allocations.
+- Corrected clean-clone and GitHub Actions dependency restoration by using
+  7-Zip for the LZMA-compressed SDK instead of the inbox Windows `tar.exe`.
+  Version tags now rebuild and audit before attaching the installable component
+  and checksum directly to a GitHub Release.
 
 ## 0.2.26 — direct queue access and release hardening
 

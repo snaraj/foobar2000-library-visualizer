@@ -1,0 +1,129 @@
+name: Publish component release
+
+on:
+  push:
+    tags:
+      - 'v0.*.*'
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-x64:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate release tag
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          if ($tag -cnotmatch '^v0\.\d+\.\d+$') {
+              throw "Invalid prerelease tag: $tag"
+          }
+          $componentFolders = @(
+              Get-ChildItem -LiteralPath './src' -Directory |
+                  Where-Object { $_.Name -like 'foo_*' }
+          )
+          if ($componentFolders.Count -ne 1) {
+              throw 'Expected exactly one src/foo_* component folder.'
+          }
+          $componentSource = Join-Path $componentFolders[0].FullName `
+              'component.cpp'
+          $source = Get-Content -LiteralPath $componentSource -Raw
+          $match = [regex]::Match(
+              $source,
+              'DECLARE_COMPONENT_VERSION\s*\(\s*"[^"]*"\s*,\s*"' +
+                  '(?<version>0\.\d+\.\d+)"'
+          )
+          if ($match.Success) {
+              $version = $match.Groups['version'].Value
+          }
+          else {
+              $versions = @(
+                  Get-ChildItem -LiteralPath $componentFolders[0].FullName `
+                      -Recurse -File |
+                      Where-Object {
+                          $_.Extension -in @('.props', '.vcxproj')
+                      } |
+                      ForEach-Object {
+                          $projectText = Get-Content -LiteralPath $_.FullName `
+                              -Raw
+                          [regex]::Matches(
+                              $projectText,
+                              '<[A-Za-z_][A-Za-z0-9_.-]*Version>' +
+                                  '(?<version>0\.\d+\.\d+)' +
+                                  '</[A-Za-z_][A-Za-z0-9_.-]*Version>'
+                          ) | ForEach-Object {
+                              $_.Groups['version'].Value
+                          }
+                      } |
+                      Sort-Object -Unique
+              )
+              if ($versions.Count -ne 1) {
+                  throw 'Could not resolve one component version from ' +
+                      'component.cpp or its MSBuild properties.'
+              }
+              $version = $versions[0]
+          }
+          $expectedTag = 'v' + $version
+          if ($tag -cne $expectedTag) {
+              throw "Release tag $tag does not match $expectedTag."
+          }
+      - name: Add x64 MSBuild to PATH
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+        with:
+          msbuild-architecture: x64
+      - name: Restore pinned SDK and WTL
+        shell: pwsh
+        run: ./scripts/bootstrap-dependencies.ps1
+      - name: Build, test, and package
+        shell: pwsh
+        run: ./scripts/build-and-package.ps1 -Configuration Release -Clean
+      - name: Audit package
+        shell: pwsh
+        run: ./scripts/audit-package.ps1 -Configuration Release
+      - name: Publish audited GitHub Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = @(
+              Get-ChildItem -LiteralPath './packages' `
+                  -Filter '*.fb2k-component' -File
+          )
+          if ($packages.Count -ne 1) {
+              throw 'Expected exactly one audited .fb2k-component package.'
+          }
+          $checksums = Join-Path (Resolve-Path './packages').Path `
+              'SHA256SUMS.txt'
+          if (-not (Test-Path -LiteralPath $checksums -PathType Leaf)) {
+              throw 'Missing packages/SHA256SUMS.txt.'
+          }
+
+          & gh release view $env:GITHUB_REF_NAME *> $null
+          $releaseExists = $LASTEXITCODE -eq 0
+          if ($releaseExists) {
+              & gh release upload $env:GITHUB_REF_NAME `
+                  $packages[0].FullName $checksums --clobber
+          }
+          else {
+              & gh release create $env:GITHUB_REF_NAME `
+                  $packages[0].FullName $checksums `
+                  --verify-tag --prerelease --generate-notes `
+                  --title $env:GITHUB_REF_NAME
+          }
+          if ($LASTEXITCODE -ne 0) {
+              throw 'GitHub Release asset publication failed.'
+          }

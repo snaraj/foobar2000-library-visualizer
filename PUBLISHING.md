@@ -1,7 +1,7 @@
 # Publication and version-control plan
 
-This repository is prepared for publication, but publication and Git history
-creation are intentionally outside the current release-hardening work.
+This repository is prepared for independent source publication and automated,
+tag-gated binary releases. Each component keeps its own history and release.
 
 ## Repository boundary
 
@@ -32,6 +32,11 @@ On a clean clone or in CI, run:
 ```powershell
 .\scripts\bootstrap-dependencies.ps1
 ```
+
+Bootstrap requires 7-Zip 19 or newer. The script resolves `7z.exe` or
+`7zz.exe` from `PATH`, then checks the standard Windows 7-Zip installation
+directories. It uses that extractor for both the SDK `.7z` and WTL `.nupkg`;
+the downloaded bytes are still rejected unless they match the lock SHA-256.
 
 With no cache setting, the script keeps downloads in the ignored
 `vendor/.downloads/` directory and extracts real dependency directories under
@@ -85,40 +90,44 @@ component history readable. Tag only tested release commits as `v0.x.y`.
 
 ## Continuous integration
 
-`.github/workflows/build.yml` is a non-publishing gate. It:
+`.github/workflows/build.yml` is the non-publishing branch and pull-request
+gate. It:
 
 1. uses the `windows-2022` runner for exact Visual Studio 2022/MSVC v143 parity
    with the documented local toolchain and read-only repository permissions;
 2. pins every action to an immutable full commit SHA;
 3. restores the hash-pinned SDK and WTL;
 4. builds Release x64, runs deterministic tests, and packages the component;
-5. audits the package and uploads only the component plus `SHA256SUMS.txt`.
+5. audits the package and uploads only the component plus `SHA256SUMS.txt` as a
+   short-lived Actions artifact.
 
-The workflow deliberately does not install into foobar2000, contact lyric or
-metadata providers, publish a release, or require secrets. Keep live-provider,
-4K/DPI, animation, resize, rapid-skip, and menu checks in the documented manual
-release pass.
+`.github/workflows/release.yml` is separate and runs only for `v0.x.y` tags. It
+validates the tag against `DECLARE_COMPONENT_VERSION`, rebuilds and audits from
+the tagged source, and gives only that job `contents: write`. The runner's
+GitHub CLI creates or updates a prerelease containing exactly the audited
+`.fb2k-component` and `SHA256SUMS.txt`.
+
+Neither workflow installs into foobar2000 or contacts lyric or metadata
+providers. Keep live-provider, 4K/DPI, animation, resize, rapid-skip, and menu
+checks in the documented manual release pass.
 
 Protect `main` with the release-gate job as a required check. Enable secret
 scanning and dependency alerts when the repository is created. Review action
 updates deliberately and replace the pinned SHA only after checking the
 upstream release.
 
-## Later release procedure
-
-When publication is authorized:
+## Release procedure
 
 1. update version text, changelog, README, and release checklist;
 2. run the complete local Release, package-audit, performance, media, and
    installed-foobar test matrix;
 3. merge only after CI succeeds;
-4. tag the exact commit;
-5. attach the audited `.fb2k-component` and `SHA256SUMS.txt` to a GitHub
-   Release, with the relevant changelog entry as release notes.
+4. tag the exact commit as the matching `v0.x.y` and push the tag;
+5. confirm the tag workflow rebuilt and audited the package and attached the
+   `.fb2k-component` and `SHA256SUMS.txt` to the GitHub Release.
 
-Do not upload the SDK/WTL trees or local build output as release assets. Do not
-automate publishing until tag protection, release permissions, and the final
-manual visual checklist are in place.
+Do not upload the SDK/WTL trees or other local build output as release assets.
+Do not move a tag after publication; publish a new patch version instead.
 
 ## Primary references
 
@@ -127,3 +136,4 @@ manual visual checklist are in place.
 - <https://github.com/Win32-WTL/WTL>
 - <https://docs.github.com/en/actions/reference/security/secure-use>
 - <https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts>
+- <https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases>

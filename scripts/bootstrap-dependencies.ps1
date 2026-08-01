@@ -14,7 +14,35 @@ $repository = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $vendor = Join-Path $repository 'vendor'
 $manifestPath = Join-Path $repository 'build-dependencies.lock.json'
 $stampFileName = '.build-dependency-stamp.json'
-$tar = Get-Command 'tar.exe' -ErrorAction Stop
+
+function Resolve-SevenZip {
+    foreach ($name in @('7z.exe', '7zz.exe')) {
+        $command = Get-Command $name -CommandType Application `
+            -ErrorAction SilentlyContinue
+        if ($command) {
+            return $command.Source
+        }
+    }
+
+    $programFiles = [Environment]::GetFolderPath(
+        [Environment+SpecialFolder]::ProgramFiles)
+    $programFilesX86 = [Environment]::GetFolderPath(
+        [Environment+SpecialFolder]::ProgramFilesX86)
+    $knownPaths = @()
+    foreach ($root in @($programFiles, $programFilesX86)) {
+        if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $knownPaths += Join-Path $root '7-Zip\7z.exe'
+        }
+    }
+    foreach ($path in $knownPaths) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            return $path
+        }
+    }
+
+    throw '7-Zip is required to extract the pinned foobar2000 SDK and WTL ' +
+        'archives. Install 7-Zip 19 or newer and rerun the bootstrap.'
+}
 
 function Get-FullPath {
     param(
@@ -419,6 +447,8 @@ function Install-PinnedDependency {
         [Parameter(Mandatory)]
         [string] $Downloads,
         [Parameter(Mandatory)]
+        [string] $SevenZip,
+        [Parameter(Mandatory)]
         [string] $ManifestSha256
     )
 
@@ -449,14 +479,32 @@ function Install-PinnedDependency {
             })
     ) | Sort-Object Length -Descending | Select-Object -First 1
     if ($longestRequiredPath.Length -ge 240) {
-        throw "Dependency extraction path is too long for tar.exe: " +
+        throw "Dependency extraction path is too long: " +
             "$longestRequiredPath. Choose a shorter repository or -CacheRoot."
     }
     [void](New-Item -ItemType Directory -Path $stage)
     try {
-        & $tar.Source -xf $archive -C $stage
-        if ($LASTEXITCODE -ne 0) {
-            throw "tar failed with exit code $LASTEXITCODE for $archive."
+        $extractArgs = @(
+            'x', '-y', '-bd', '-bso1', '-bse1', '-bsp0',
+            "-o$stage", '--', $archive
+        )
+        $extractOutput = @(& $SevenZip @extractArgs)
+        $extractExitCode = $LASTEXITCODE
+        foreach ($line in $extractOutput) {
+            Write-Host $line
+        }
+        if ($extractExitCode -ne 0) {
+            throw "7-Zip failed with exit code $extractExitCode for $archive."
+        }
+        $reparsePoint = Get-ChildItem -LiteralPath $stage -Recurse -Force |
+            Where-Object {
+                ($_.Attributes -band
+                    [System.IO.FileAttributes]::ReparsePoint) -ne 0
+            } |
+            Select-Object -First 1
+        if ($reparsePoint) {
+            throw "Archive for $($Dependency.id) extracted a forbidden " +
+                "reparse point: $($reparsePoint.FullName)"
         }
         foreach ($relative in @($Dependency.requiredFiles)) {
             if (-not (Test-Path -LiteralPath (Join-Path $stage $relative) `
@@ -626,11 +674,13 @@ else {
     $lockPath = Join-Path $downloads '.bootstrap.lock'
 }
 
+$sevenZip = Resolve-SevenZip
 $bootstrapLock = Enter-BootstrapLock -Path $lockPath
 try {
     foreach ($dependency in $manifestData.Dependencies) {
         $target = Install-PinnedDependency -Dependency $dependency `
             -InstallRoot $installRoot -Downloads $downloads `
+            -SevenZip $sevenZip `
             -ManifestSha256 $manifestData.Sha256
         if ($centralMode) {
             $junction = Join-Path $vendor (
