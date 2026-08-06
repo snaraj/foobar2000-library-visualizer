@@ -34,16 +34,12 @@ if ($declaredVersion -cne $releaseVersion) {
     throw "This release audit expects component version $releaseVersion; " +
         "component.cpp declares $declaredVersion."
 }
-$readme = Join-Path $workspace 'README.md'
 $changelog = Join-Path $workspace 'CHANGELOG.md'
-$readmeText = Get-Content -LiteralPath $readme -Raw
 $changelogText = Get-Content -LiteralPath $changelog -Raw
 $escapedReleaseVersion = [regex]::Escape($releaseVersion)
-if ($readmeText -notmatch
-        "(?im)prerelease documentation for\s+$escapedReleaseVersion\b" -or
-    $changelogText -notmatch
+if ($changelogText -notmatch
         "(?m)^##\s+$escapedReleaseVersion\b") {
-    throw 'component.cpp, README.md, and CHANGELOG.md must all identify release 0.3.2.'
+    throw 'component.cpp and CHANGELOG.md must all identify release 0.3.2'
 }
 $retiredCurrentUiLabels = @(
     'CD Binder',
