@@ -42,3 +42,6 @@ Desktop.ini
 .DS_Store
 .idea/
 .vscode/
+
+# Testing Elements
+artifacts/
