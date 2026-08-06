@@ -1,4 +1,4 @@
-# Music Library Visualizer v0.3.3
+# Music Library Visualizer v0.3.2
 
 Music Library Visualizer is a native x64 **foobar2000 2.x Default UI**
 component for browsing a large media library as an album list with enhanced functionality and costumization.
