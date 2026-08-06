@@ -44,4 +44,4 @@ Desktop.ini
 .vscode/
 
 # Testing Elements
-artifacts/
+artifacts/*
