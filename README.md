@@ -7,6 +7,18 @@ component for browsing a large media library as a virtualized album list with
 an artwork-led stage. It is deliberately a Windows/C++ component: no webview,
 scripting runtime, database, network service, or runtime download is used.
 
+![Simple navigation behavior](docs/simple-navigation-behavior.gif)
+
+------
+
+<p align="center">
+  <img src="docs/simple-navigation-behavior.gif" alt="Simple navigation behavior" />
+</p>
+
+<p align="center">
+  <em>Simple navigation behavior.</em>
+</p>
+
 Created and maintained by **Samuel Naranjo**
 ([snaranjohoyos@gmail.com](mailto:snaranjohoyos@gmail.com)).
 
@@ -14,7 +26,8 @@ Created and maintained by **Samuel Naranjo**
 
 ## Table of contents
 
-- [What it does](#what-it-does)
+- [Visualizations](#)
+- [In depth breakdown](#what-it-does)
 - [Artwork presentations](#artwork-presentations)
 - [Install](#install)
 - [Use the panel](#use-the-panel)
