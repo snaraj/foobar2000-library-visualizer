@@ -17,6 +17,8 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Check out tagged source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,6 +94,12 @@ jobs:
       - name: Audit package
         shell: pwsh
         run: ./scripts/audit-package.ps1 -Configuration Release
+      - name: Attest audited release assets
+        uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+        with:
+          subject-path: |
+            packages/*.fb2k-component
+            packages/SHA256SUMS.txt
       - name: Publish audited GitHub Release assets
         shell: pwsh
         env:
@@ -112,18 +120,64 @@ jobs:
               throw 'Missing packages/SHA256SUMS.txt.'
           }
 
-          & gh release view $env:GITHUB_REF_NAME *> $null
+          $releaseJson = & gh release view $env:GITHUB_REF_NAME `
+              --json assets 2> $null
           $releaseExists = $LASTEXITCODE -eq 0
           if ($releaseExists) {
-              & gh release upload $env:GITHUB_REF_NAME `
-                  $packages[0].FullName $checksums --clobber
+              $release = $releaseJson | ConvertFrom-Json
+              $assets = @($release.assets)
+              $expectedFiles = @(
+                  $packages[0]
+                  Get-Item -LiteralPath $checksums
+              )
+              if ($assets.Count -ne $expectedFiles.Count) {
+                  throw 'Existing release has an unexpected asset set. ' +
+                      'Release assets are immutable; publish a new patch tag.'
+              }
+
+              $downloadRoot = Join-Path $env:RUNNER_TEMP `
+                  ('existing-release-' + [guid]::NewGuid().ToString('N'))
+              New-Item -ItemType Directory -Path $downloadRoot | Out-Null
+              try {
+                  foreach ($expected in $expectedFiles) {
+                      $matches = @(
+                          $assets | Where-Object {
+                              $_.name -ceq $expected.Name
+                          }
+                      )
+                      if ($matches.Count -ne 1) {
+                          throw "Existing release is missing $($expected.Name). " +
+                              'Release assets are immutable; publish a new ' +
+                              'patch tag.'
+                      }
+                      & gh release download $env:GITHUB_REF_NAME `
+                          --pattern $expected.Name --dir $downloadRoot
+                      if ($LASTEXITCODE -ne 0) {
+                          throw "Could not download existing $($expected.Name)."
+                      }
+                      $downloaded = Join-Path $downloadRoot $expected.Name
+                      $localHash = (Get-FileHash -LiteralPath `
+                          $expected.FullName -Algorithm SHA256).Hash
+                      $remoteHash = (Get-FileHash -LiteralPath `
+                          $downloaded -Algorithm SHA256).Hash
+                      if ($localHash -cne $remoteHash) {
+                          throw "Existing release asset $($expected.Name) " +
+                              'differs from this rebuild. Assets are immutable; ' +
+                              'publish a new patch tag.'
+                      }
+                  }
+              }
+              finally {
+                  Remove-Item -LiteralPath $downloadRoot -Recurse -Force
+              }
+              Write-Output 'Existing release assets are byte-identical; no-op.'
           }
           else {
               & gh release create $env:GITHUB_REF_NAME `
                   $packages[0].FullName $checksums `
                   --verify-tag --prerelease --generate-notes `
                   --title $env:GITHUB_REF_NAME
-          }
-          if ($LASTEXITCODE -ne 0) {
-              throw 'GitHub Release asset publication failed.'
+              if ($LASTEXITCODE -ne 0) {
+                  throw 'GitHub Release asset publication failed.'
+              }
           }

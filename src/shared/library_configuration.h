@@ -7,6 +7,9 @@
 #include "library_numeric_policy.h"
 #include "library_background_policy.h"
 #include "album_art_backdrop_policy.h"
+#include "artwork_frame_style.h"
+#include "library_artwork_size_policy.h"
+#include "library_table_interaction_policy.h"
 
 #include <cstdint>
 #include <string>
@@ -17,7 +20,7 @@ namespace configuration_policy {
 
 using numeric_policy::IntRange;
 
-inline constexpr std::int32_t current_version = 5;
+inline constexpr std::int32_t current_version = 9;
 inline constexpr std::size_t max_serialized_bytes = 256U * 1024U;
 inline constexpr std::size_t max_background_path_bytes = 32767U * 4U;
 
@@ -29,20 +32,18 @@ inline constexpr IntRange overscan_rows{0, 64, 4};
 inline constexpr IntRange prefetch_albums{0, 256, 24};
 inline constexpr IntRange artwork_cache_entries{8, 1024, 192};
 inline constexpr IntRange artwork_cache_megabytes{16, 1024, 256};
-inline constexpr IntRange animation_duration_ms{80, 2000, 360};
 inline constexpr IntRange search_debounce_ms{0, 1000, 120};
 inline constexpr IntRange background_tint_percent{0, 100, 24};
 inline constexpr IntRange background_scrim_percent{0, 100, 34};
 inline constexpr IntRange album_art_blur_percent{
     0, 100, album_art_backdrop_policy::default_blur_percent};
-inline constexpr IntRange album_art_opacity_percent{
-    0, 100, album_art_backdrop_policy::default_opacity_percent};
+inline constexpr IntRange glass_strength_percent{0, 100, 25};
+inline constexpr IntRange search_toolbar_height_dip{32, 96, 36};
 
 inline RenderMode normalize_render_mode(std::int64_t value) noexcept {
-    if (value < 0 || value >= render_mode_count) {
-        return RenderMode::single_cover;
-    }
-    return static_cast<RenderMode>(value);
+    return value == static_cast<std::int64_t>(RenderMode::mosaic_wall)
+               ? RenderMode::mosaic_wall
+               : RenderMode::single_cover;
 }
 
 inline SelectionFollowMode normalize_follow_mode(
@@ -94,21 +95,18 @@ struct LibraryConfiguration {
         configuration_policy::artwork_cache_entries.fallback;
     std::int32_t artwork_cache_megabytes =
         configuration_policy::artwork_cache_megabytes.fallback;
-    std::int32_t animation_duration_ms =
-        configuration_policy::animation_duration_ms.fallback;
     std::int32_t search_debounce_ms =
         configuration_policy::search_debounce_ms.fallback;
     bool show_thumbnails = true;
     bool show_year = true;
     bool show_track_count = true;
-    bool animation_enabled = true;
     bool wrap_cover_navigation = false;
     // Version 2 append-only field. Version 1 payloads decode to zero.
     std::int32_t artwork_table_gap_dip =
         configuration_policy::artwork_table_gap_dip.fallback;
-    // Version 3 append-only fields. Legacy payloads retain album material.
+    // Version 3 append-only fields. Source 0 migrates to album artwork.
     background_policy::SourceMode background_source =
-        background_policy::SourceMode::album_material;
+        background_policy::SourceMode::album_art_backdrop;
     std::string background_path_utf8;
     std::int32_t background_tint_percent =
         configuration_policy::background_tint_percent.fallback;
@@ -118,12 +116,34 @@ struct LibraryConfiguration {
     // Version 4 append-only field. Diagnostics are opt-in and write only to
     // foobar2000's in-memory Console through a fixed-memory flood policy.
     bool console_diagnostics = false;
-    // Version 5 append-only fields. They are inert until the opt-in album
-    // artwork backdrop source is selected.
+    // Version 5 append-only blur field. The following v6 field controls only
+    // draw-time composition; the retired v5 opacity slot remains codec-only.
     std::int32_t album_art_blur_percent =
         configuration_policy::album_art_blur_percent.fallback;
-    std::int32_t album_art_opacity_percent =
-        configuration_policy::album_art_opacity_percent.fallback;
+    std::int32_t glass_strength_percent =
+        configuration_policy::glass_strength_percent.fallback;
+    // Version 7 append-only search-toolbar geometry. Older payloads use the
+    // compact default without changing any preceding wire offset.
+    std::int32_t search_toolbar_height_dip =
+        configuration_policy::search_toolbar_height_dip.fallback;
+    // Version 8 append-only Single Cover scale and frame composition. Older
+    // payloads retain the current maximum cover and balanced accent frame.
+    std::int32_t single_cover_size_percent =
+        artwork_size_policy::default_single_cover_size_percent;
+    artwork_frame_style::BorderWeight artwork_border_weight =
+        artwork_frame_style::BorderWeight::defined;
+    artwork_frame_style::ShadowDepth artwork_shadow_depth =
+        artwork_frame_style::ShadowDepth::balanced;
+    artwork_frame_style::BorderTone artwork_border_tone =
+        artwork_frame_style::BorderTone::album_accent;
+
+    // Version 9 append-only table interaction state. The zero width profile
+    // retains bit-for-bit legacy responsive geometry until the user drags a
+    // header separator; marquee timing is one bounded hovered-row policy.
+    std::uint64_t table_column_width_profile =
+        table_interaction_policy::automatic_width_profile;
+    std::int32_t marquee_hover_delay_ms =
+        table_interaction_policy::default_marquee_hover_delay_ms;
 
     void normalize() noexcept {
         using numeric_policy::normalize;
@@ -158,9 +178,6 @@ struct LibraryConfiguration {
         artwork_cache_megabytes = normalize(
             artwork_cache_megabytes,
             configuration_policy::artwork_cache_megabytes);
-        animation_duration_ms = normalize(
-            animation_duration_ms,
-            configuration_policy::animation_duration_ms);
         search_debounce_ms = normalize(
             search_debounce_ms,
             configuration_policy::search_debounce_ms);
@@ -175,10 +192,31 @@ struct LibraryConfiguration {
         album_art_blur_percent = normalize(
             album_art_blur_percent,
             configuration_policy::album_art_blur_percent);
-        album_art_opacity_percent = normalize(
-            album_art_opacity_percent,
-            configuration_policy::album_art_opacity_percent);
+        glass_strength_percent = normalize(
+            glass_strength_percent,
+            configuration_policy::glass_strength_percent);
+        search_toolbar_height_dip = normalize(
+            search_toolbar_height_dip,
+            configuration_policy::search_toolbar_height_dip);
         const auto nul = background_path_utf8.find('\0');
+        single_cover_size_percent =
+            artwork_size_policy::normalize_single_cover_size_percent(
+                single_cover_size_percent);
+        artwork_border_weight =
+            artwork_frame_style::normalize_border_weight(
+                static_cast<std::int64_t>(artwork_border_weight));
+        artwork_shadow_depth =
+            artwork_frame_style::normalize_shadow_depth(
+                static_cast<std::int64_t>(artwork_shadow_depth));
+        artwork_border_tone =
+            artwork_frame_style::normalize_border_tone(
+                static_cast<std::int64_t>(artwork_border_tone));
+        table_column_width_profile =
+            table_interaction_policy::normalize_width_profile(
+                table_column_width_profile);
+        marquee_hover_delay_ms =
+            table_interaction_policy::normalize_marquee_hover_delay_ms(
+                marquee_hover_delay_ms);
         if (nul != std::string::npos) {
             background_path_utf8.resize(nul);
         }

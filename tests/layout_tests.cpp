@@ -4,6 +4,7 @@
 #include "../src/shared/library_configuration.h"
 #include "../src/shared/library_configuration_codec.h"
 #include "../src/shared/library_configuration_effect_policy.h"
+#include "../src/shared/library_menu_policy.h"
 #include "../src/shared/album_art_backdrop_policy.h"
 #include "../src/shared/console_diagnostics_policy.h"
 #include "../src/shared/library_background_policy.h"
@@ -98,8 +99,22 @@ void test_configuration() {
             configuration.follow_mode ==
                 SelectionFollowMode::library_selection &&
             configuration.view_mode ==
-                LibraryViewMode::artist_album_year,
-        "v5 defaults are the requested single-cover selection-following view");
+                LibraryViewMode::artist_album_year &&
+            configuration.background_source ==
+                background_policy::SourceMode::album_art_backdrop &&
+            configuration.search_toolbar_height_dip == 36 &&
+            configuration.single_cover_size_percent == 100 &&
+            configuration.artwork_border_weight ==
+                artwork_frame_style::BorderWeight::defined &&
+            configuration.artwork_shadow_depth ==
+                artwork_frame_style::ShadowDepth::balanced &&
+            configuration.artwork_border_tone ==
+                artwork_frame_style::BorderTone::album_accent &&
+            configuration.table_column_width_profile ==
+                table_interaction_policy::automatic_width_profile &&
+            configuration.marquee_hover_delay_ms == 800 &&
+            LibraryConfiguration::current_version == 9,
+        "v9 defaults retain legacy columns and an 800 ms hovered-album marquee");
 
     configuration.render_mode = static_cast<RenderMode>(-999);
     configuration.follow_mode =
@@ -117,7 +132,6 @@ void test_configuration() {
     configuration.prefetch_albums = -5000;
     configuration.artwork_cache_entries = 5000;
     configuration.artwork_cache_megabytes = -5000;
-    configuration.animation_duration_ms = 5000;
     configuration.search_debounce_ms = -5000;
     configuration.artwork_table_gap_dip = 5000;
     configuration.background_source =
@@ -125,7 +139,24 @@ void test_configuration() {
     configuration.background_tint_percent = -5000;
     configuration.background_scrim_percent = 5000;
     configuration.album_art_blur_percent = -5000;
-    configuration.album_art_opacity_percent = 5000;
+    configuration.glass_strength_percent = 5000;
+    configuration.search_toolbar_height_dip =
+        std::numeric_limits<std::int32_t>::min();
+    configuration.single_cover_size_percent =
+        std::numeric_limits<std::int32_t>::min();
+    configuration.artwork_border_weight =
+        static_cast<artwork_frame_style::BorderWeight>(
+            std::numeric_limits<std::int32_t>::min());
+    configuration.artwork_shadow_depth =
+        static_cast<artwork_frame_style::ShadowDepth>(
+            std::numeric_limits<std::int32_t>::max());
+    configuration.artwork_border_tone =
+        static_cast<artwork_frame_style::BorderTone>(
+            std::numeric_limits<std::int32_t>::max());
+    configuration.table_column_width_profile =
+        std::numeric_limits<std::uint64_t>::max();
+    configuration.marquee_hover_delay_ms =
+        std::numeric_limits<std::int32_t>::min();
     configuration.background_path_utf8 =
         std::string(
             configuration_policy::max_background_path_bytes + 100U,
@@ -148,20 +179,32 @@ void test_configuration() {
             configuration.prefetch_albums == 0 &&
             configuration.artwork_cache_entries == 1024 &&
             configuration.artwork_cache_megabytes == 16 &&
-            configuration.animation_duration_ms == 2000 &&
             configuration.search_debounce_ms == 0 &&
             configuration.artwork_table_gap_dip == 96 &&
             configuration.background_source ==
-                background_policy::SourceMode::album_material &&
+                background_policy::SourceMode::album_art_backdrop &&
             configuration.background_tint_percent == 0 &&
             configuration.background_scrim_percent == 100 &&
             configuration.album_art_blur_percent == 0 &&
-            configuration.album_art_opacity_percent == 100 &&
+            configuration.glass_strength_percent == 100 &&
+            configuration.search_toolbar_height_dip == 32 &&
+            configuration.single_cover_size_percent == 40 &&
+            configuration.artwork_border_weight ==
+                artwork_frame_style::BorderWeight::defined &&
+            configuration.artwork_shadow_depth ==
+                artwork_frame_style::ShadowDepth::balanced &&
+            configuration.artwork_border_tone ==
+                artwork_frame_style::BorderTone::album_accent &&
+            configuration.table_column_width_profile ==
+                table_interaction_policy::normalize_width_profile(
+                    std::numeric_limits<std::uint64_t>::max()) &&
+            configuration.marquee_hover_delay_ms ==
+                table_interaction_policy::minimum_marquee_hover_delay_ms &&
             configuration.background_path_utf8.size() ==
                 configuration_policy::max_background_path_bytes,
         "all hostile numeric settings clamp to named boundaries");
 
-    configuration.render_mode = RenderMode::binder_flip;
+    configuration.render_mode = RenderMode::mosaic_wall;
     configuration.follow_mode = SelectionFollowMode::now_playing;
     configuration.view_mode = LibraryViewMode::genre;
     configuration.sort_direction = SortDirection::descending;
@@ -176,15 +219,29 @@ void test_configuration() {
     configuration.background_reduced_motion = true;
     configuration.console_diagnostics = true;
     configuration.album_art_blur_percent = 70;
-    configuration.album_art_opacity_percent = 80;
+    configuration.glass_strength_percent = 80;
+    configuration.search_toolbar_height_dip = 80;
+    configuration.single_cover_size_percent = 70;
+    configuration.artwork_border_weight =
+        artwork_frame_style::BorderWeight::heavy;
+    configuration.artwork_shadow_depth =
+        artwork_frame_style::ShadowDepth::deep;
+    configuration.artwork_border_tone =
+        artwork_frame_style::BorderTone::bright_neutral;
+    configuration.table_column_width_profile =
+        table_interaction_policy::pack_width_profile(
+            std::array<std::uint16_t,
+                table_interaction_policy::column_count>{{
+                    120U, 420U, 650U, 90U, 70U}});
+    configuration.marquee_hover_delay_ms = 1100;
     const auto encoded = configuration_codec::encode(configuration);
     LibraryConfiguration decoded;
     expect(
         configuration_codec::decode(
             encoded.data(), encoded.size(), decoded),
-        "valid v5 configuration round-trips");
+        "valid v9 configuration round-trips");
     expect(
-        decoded.render_mode == RenderMode::binder_flip &&
+        decoded.render_mode == RenderMode::mosaic_wall &&
             decoded.follow_mode == SelectionFollowMode::now_playing &&
             decoded.view_mode == LibraryViewMode::genre &&
             decoded.sort_direction == SortDirection::descending &&
@@ -199,10 +256,139 @@ void test_configuration() {
             decoded.background_reduced_motion &&
             decoded.console_diagnostics &&
             decoded.album_art_blur_percent == 70 &&
-            decoded.album_art_opacity_percent == 80,
+            decoded.glass_strength_percent == 80 &&
+            decoded.search_toolbar_height_dip == 80 &&
+            decoded.single_cover_size_percent == 70 &&
+            decoded.artwork_border_weight ==
+                artwork_frame_style::BorderWeight::heavy &&
+            decoded.artwork_shadow_depth ==
+                artwork_frame_style::ShadowDepth::deep &&
+            decoded.artwork_border_tone ==
+                artwork_frame_style::BorderTone::bright_neutral &&
+            decoded.table_column_width_profile ==
+                configuration.table_column_width_profile &&
+            decoded.marquee_hover_delay_ms == 1100,
         "round-trip preserves all typed state");
 
-    auto legacy_v4 = encoded;
+    const auto overwrite_i32 = [](
+        std::vector<std::uint8_t>& bytes,
+        std::size_t offset,
+        std::int32_t value) {
+        const auto bits = static_cast<std::uint32_t>(value);
+        for (std::size_t byte = 0U; byte < 4U; ++byte) {
+            bytes[offset + byte] = static_cast<std::uint8_t>(
+                (bits >> (byte * 8U)) & 0xFFU);
+        }
+    };
+    for (const auto raw : {1, 2, 3}) {
+        auto legacy_mode = encoded;
+        overwrite_i32(legacy_mode, 4U, raw);
+        LibraryConfiguration migrated;
+        expect(
+            configuration_codec::decode(
+                legacy_mode.data(), legacy_mode.size(), migrated) &&
+                migrated.render_mode == RenderMode::single_cover,
+            "retired render-mode wires migrate privately to single cover");
+    }
+    auto mosaic_wire = encoded;
+    overwrite_i32(mosaic_wire, 4U, 4);
+    expect(
+        configuration_codec::decode(
+            mosaic_wire.data(), mosaic_wire.size(), decoded) &&
+            decoded.render_mode == RenderMode::mosaic_wall,
+        "sparse render-mode wire 4 remains Mosaic wall");
+    for (const auto raw : {0, 1, 2}) {
+        auto legacy_source = encoded;
+        overwrite_i32(legacy_source, 65U, raw);
+        LibraryConfiguration migrated;
+        expect(
+            configuration_codec::decode(
+                legacy_source.data(), legacy_source.size(), migrated) &&
+                migrated.background_source ==
+                    (raw == 1
+                         ? background_policy::SourceMode::custom_raster
+                         : background_policy::SourceMode::album_art_backdrop) &&
+                migrated.background_path_utf8 ==
+                    "L:\\Aesthetic\\stage.gif",
+            "source 0 migrates to artwork while custom source/path survive");
+    }
+
+    const auto has_v8_defaults =
+        [](const LibraryConfiguration& value) noexcept {
+            return value.single_cover_size_percent == 100 &&
+                   value.artwork_border_weight ==
+                       artwork_frame_style::BorderWeight::defined &&
+                   value.artwork_shadow_depth ==
+                       artwork_frame_style::ShadowDepth::balanced &&
+                   value.artwork_border_tone ==
+                       artwork_frame_style::BorderTone::album_accent;
+        };
+    const auto has_v9_defaults =
+        [](const LibraryConfiguration& value) noexcept {
+            return value.table_column_width_profile ==
+                       table_interaction_policy::automatic_width_profile &&
+                   value.marquee_hover_delay_ms ==
+                       table_interaction_policy::
+                           default_marquee_hover_delay_ms;
+        };
+    const auto has_legacy_defaults =
+        [&](const LibraryConfiguration& value) noexcept {
+            return has_v8_defaults(value) && has_v9_defaults(value);
+        };
+
+    auto legacy_v8 = encoded;
+    legacy_v8.resize(legacy_v8.size() - 12U);
+    legacy_v8[0U] = 8U;
+    LibraryConfiguration legacy_v8_decoded;
+    expect(
+        configuration_codec::decode(
+            legacy_v8.data(), legacy_v8.size(), legacy_v8_decoded) &&
+            legacy_v8_decoded.single_cover_size_percent == 70 &&
+            legacy_v8_decoded.artwork_border_weight ==
+                artwork_frame_style::BorderWeight::heavy &&
+            has_v9_defaults(legacy_v8_decoded),
+        "v8 payloads retain frame settings and gain automatic columns plus 800 ms dwell");
+
+    auto legacy_v7 = legacy_v8;
+    legacy_v7.resize(legacy_v7.size() - 16U);
+    legacy_v7[0U] = 7U;
+    LibraryConfiguration legacy_v7_decoded;
+    expect(
+        configuration_codec::decode(
+            legacy_v7.data(), legacy_v7.size(), legacy_v7_decoded) &&
+            legacy_v7_decoded.search_toolbar_height_dip == 80 &&
+            has_legacy_defaults(legacy_v7_decoded),
+        "v7 payloads gain v8 frame and v9 table interaction defaults");
+
+    auto legacy_v6 = legacy_v7;
+    legacy_v6.resize(legacy_v6.size() - 4U);
+    legacy_v6[0U] = 6U;
+    LibraryConfiguration legacy_v6_decoded;
+    expect(
+        configuration_codec::decode(
+            legacy_v6.data(), legacy_v6.size(), legacy_v6_decoded) &&
+            legacy_v6_decoded.glass_strength_percent == 80 &&
+            legacy_v6_decoded.search_toolbar_height_dip ==
+                configuration_policy::search_toolbar_height_dip.fallback &&
+            has_legacy_defaults(legacy_v6_decoded),
+        "v6 payloads retain glass and gain compact search-toolbar geometry");
+
+    auto legacy_v5 = legacy_v6;
+    legacy_v5.resize(legacy_v5.size() - 4U);
+    legacy_v5[0U] = 5U;
+    LibraryConfiguration legacy_v5_decoded;
+    expect(
+        configuration_codec::decode(
+            legacy_v5.data(), legacy_v5.size(), legacy_v5_decoded) &&
+            legacy_v5_decoded.album_art_blur_percent == 70 &&
+            legacy_v5_decoded.glass_strength_percent ==
+                configuration_policy::glass_strength_percent.fallback &&
+            legacy_v5_decoded.search_toolbar_height_dip ==
+                configuration_policy::search_toolbar_height_dip.fallback &&
+            has_legacy_defaults(legacy_v5_decoded),
+        "v5 payloads retain blur and gain default glass and search geometry");
+
+    auto legacy_v4 = legacy_v5;
     legacy_v4.resize(legacy_v4.size() - 8U);
     legacy_v4[0U] = 4U;
     LibraryConfiguration legacy_v4_decoded;
@@ -215,10 +401,10 @@ void test_configuration() {
             legacy_v4_decoded.album_art_blur_percent ==
                 configuration_policy::
                     album_art_blur_percent.fallback &&
-            legacy_v4_decoded.album_art_opacity_percent ==
-                configuration_policy::
-                    album_art_opacity_percent.fallback,
-        "v4 payloads gain inert default artwork-backdrop controls");
+            legacy_v4_decoded.glass_strength_percent ==
+                configuration_policy::glass_strength_percent.fallback &&
+            has_legacy_defaults(legacy_v4_decoded),
+        "v4 payloads gain default blur and glass controls");
 
     auto legacy_v3 = legacy_v4;
     legacy_v3.pop_back();
@@ -229,7 +415,8 @@ void test_configuration() {
             legacy_v3.data(),
             legacy_v3.size(),
             legacy_v3_decoded) &&
-            !legacy_v3_decoded.console_diagnostics,
+            !legacy_v3_decoded.console_diagnostics &&
+            has_legacy_defaults(legacy_v3_decoded),
         "v3 payloads gain default-off Console diagnostics");
 
     LibraryConfiguration long_path_configuration;
@@ -261,10 +448,11 @@ void test_configuration() {
         configuration_codec::decode(
             legacy_v2.data(), legacy_v2.size(), legacy_v2_decoded) &&
             legacy_v2_decoded.background_source ==
-                background_policy::SourceMode::album_material &&
+                background_policy::SourceMode::album_art_backdrop &&
             legacy_v2_decoded.background_path_utf8.empty() &&
-            !legacy_v2_decoded.background_reduced_motion,
-        "the stable v2 payload gains the album-material defaults");
+            !legacy_v2_decoded.background_reduced_motion &&
+            has_legacy_defaults(legacy_v2_decoded),
+        "the stable v2 payload migrates to album-art defaults");
 
     auto legacy_v1 = encoded;
     legacy_v1.resize(61U);
@@ -273,7 +461,8 @@ void test_configuration() {
     expect(
         configuration_codec::decode(
             legacy_v1.data(), legacy_v1.size(), legacy_decoded) &&
-            legacy_decoded.artwork_table_gap_dip == 0,
+            legacy_decoded.artwork_table_gap_dip == 0 &&
+            has_legacy_defaults(legacy_decoded),
         "the stable v1 prefix decodes with the new gap at its default");
 
     for (std::size_t size = 0U; size < encoded.size(); ++size) {
@@ -281,7 +470,7 @@ void test_configuration() {
         expect(
             !configuration_codec::decode(
                 encoded.data(), size, truncated),
-            "every truncated v5 prefix fails closed");
+            "every truncated v9 prefix fails closed");
     }
     std::vector<std::uint8_t> oversized(
         configuration_policy::max_serialized_bytes + 1U, 0xFFU);
@@ -291,7 +480,7 @@ void test_configuration() {
         "oversized configuration is rejected before allocation");
 
     std::mt19937_64 random(0x1B4A7E51A11ULL);
-    std::array<std::uint8_t, 96> bytes{};
+    std::array<std::uint8_t, 128> bytes{};
     for (std::size_t iteration = 0U; iteration < 20000U; ++iteration) {
         for (auto& byte : bytes) {
             byte = static_cast<std::uint8_t>(random());
@@ -312,6 +501,37 @@ void test_configuration() {
                 fuzzed.background_tint_percent <= 100 &&
                 fuzzed.background_scrim_percent >= 0 &&
                 fuzzed.background_scrim_percent <= 100 &&
+                fuzzed.album_art_blur_percent >= 0 &&
+                fuzzed.album_art_blur_percent <= 100 &&
+                fuzzed.glass_strength_percent >= 0 &&
+                fuzzed.glass_strength_percent <= 100 &&
+                fuzzed.search_toolbar_height_dip >= 32 &&
+                fuzzed.search_toolbar_height_dip <= 96 &&
+                fuzzed.single_cover_size_percent ==
+                    artwork_size_policy::
+                        normalize_single_cover_size_percent(
+                            fuzzed.single_cover_size_percent) &&
+                fuzzed.artwork_border_weight ==
+                    artwork_frame_style::normalize_border_weight(
+                        static_cast<std::int64_t>(
+                            fuzzed.artwork_border_weight)) &&
+                fuzzed.artwork_shadow_depth ==
+                    artwork_frame_style::normalize_shadow_depth(
+                        static_cast<std::int64_t>(
+                            fuzzed.artwork_shadow_depth)) &&
+                fuzzed.artwork_border_tone ==
+                    artwork_frame_style::normalize_border_tone(
+                        static_cast<std::int64_t>(
+                            fuzzed.artwork_border_tone)) &&
+                fuzzed.table_column_width_profile ==
+                    table_interaction_policy::normalize_width_profile(
+                        fuzzed.table_column_width_profile) &&
+                fuzzed.marquee_hover_delay_ms >=
+                    table_interaction_policy::
+                        minimum_marquee_hover_delay_ms &&
+                fuzzed.marquee_hover_delay_ms <=
+                    table_interaction_policy::
+                        maximum_marquee_hover_delay_ms &&
                 fuzzed.background_path_utf8.size() <=
                     configuration_policy::max_background_path_bytes,
             "hostile configuration bytes cannot escape numeric bounds");
@@ -331,110 +551,470 @@ void test_configuration_effect_policy() {
 
     LibraryConfiguration current;
     current.normalize();
-    expect(
-        effects::classify(current, current) ==
-            effects::Effect::none,
+    const auto identical = effects::classify(current, current);
+    expect(effects::empty(identical),
         "identical normalized live configuration is a true no-op");
 
-    auto opacity = current;
-    opacity.album_art_opacity_percent = 60;
-    opacity.normalize();
+    auto glass = current;
+    glass.glass_strength_percent = 60;
+    glass.normalize();
+    const auto glass_work = effects::classify(current, glass);
     expect(
-        effects::classify(current, opacity) ==
-            effects::Effect::composition_only,
-        "album-art opacity alone is a stage-composition change");
+        glass_work.changed && glass_work.invalidate_stage &&
+            !glass_work.prepare_album_art && !glass_work.update_timer &&
+            !glass_work.reset_marquee,
+        "album-art glass alone is a stage-composition change");
 
-    const auto no_work = effects::plan(effects::Effect::none);
+    const auto no_work = effects::classify(current, current);
     expect(
         !no_work.invalidate_stage &&
+            !no_work.invalidate_browser &&
             !no_work.reload_background_media &&
             !no_work.update_artwork_budget &&
             !no_work.rebuild_projection &&
             !no_work.prepare_album_art &&
-            !no_work.update_timer,
+            !no_work.request_album_art_owner &&
+            !no_work.update_timer &&
+            !no_work.reset_marquee,
         "identical live configuration schedules zero work");
 
-    const auto opacity_work =
-        effects::plan(effects::Effect::composition_only);
+    const auto composition_work =
+        effects::classify(current, glass);
     expect(
-        opacity_work.invalidate_stage &&
-            !opacity_work.reload_background_media &&
-            !opacity_work.update_artwork_budget &&
-            !opacity_work.rebuild_projection &&
-            !opacity_work.prepare_album_art &&
-            !opacity_work.update_timer,
-        "opacity-only live configuration schedules stage invalidation only");
+        composition_work.invalidate_stage &&
+            !composition_work.reload_background_media &&
+            !composition_work.update_artwork_budget &&
+            !composition_work.rebuild_projection &&
+            !composition_work.prepare_album_art &&
+            !composition_work.update_timer &&
+            !composition_work.reset_marquee,
+        "glass-only live configuration schedules stage invalidation only");
 
     auto blur = current;
     blur.album_art_blur_percent = 50;
     blur.normalize();
+    const auto blur_work = effects::classify(current, blur);
     expect(
-        effects::classify(current, blur) ==
-            effects::Effect::album_art_prepare_only,
-        "blur-only live configuration re-prepares the accepted owner only");
-    const auto blur_work =
-        effects::plan(effects::Effect::album_art_prepare_only);
-    expect(
-        blur_work.invalidate_stage &&
+        blur_work.changed && blur_work.invalidate_stage &&
             !blur_work.reload_background_media &&
             !blur_work.update_artwork_budget &&
             !blur_work.rebuild_projection &&
             blur_work.prepare_album_art &&
-            !blur_work.update_timer,
+            !blur_work.request_album_art_owner &&
+            !blur_work.update_timer &&
+            !blur_work.advance_artwork_generation &&
+            !blur_work.schedule_artwork &&
+            !blur_work.reset_marquee,
         "blur-only live configuration avoids host art, media, budget, projection, and timer work");
-    blur.album_art_opacity_percent = 60;
-    blur.normalize();
-    expect(
-        effects::classify(current, blur) ==
-            effects::Effect::album_art_prepare_only,
-        "combined blur and opacity remains bounded artwork preparation");
 
-    auto expect_full = [&](auto member, const auto& replacement) {
+    blur.glass_strength_percent = 60;
+    blur.normalize();
+    const auto combined_work = effects::classify(current, blur);
+    expect(
+        combined_work.changed && combined_work.invalidate_stage &&
+            combined_work.prepare_album_art &&
+            !combined_work.request_album_art_owner &&
+            !combined_work.reload_background_media &&
+            !combined_work.update_artwork_budget &&
+            !combined_work.rebuild_projection &&
+            !combined_work.update_timer &&
+            !combined_work.advance_artwork_generation &&
+            !combined_work.schedule_artwork,
+        "combined blur and glass remains bounded artwork preparation");
+
+    auto expect_changed = [&](auto member, const auto& replacement) {
         auto changed = current;
         changed.*member = replacement;
         changed.normalize();
         expect(
-            effects::classify(current, changed) ==
-                effects::Effect::full_reconfigure,
-            "every non-opacity configuration field retains full classification");
+            effects::classify(current, changed).changed,
+            "every normalized configuration field change is classified");
     };
-    expect_full(
+    expect_changed(
         &LibraryConfiguration::render_mode,
-        RenderMode::binder_flip);
-    expect_full(
+        RenderMode::mosaic_wall);
+    expect_changed(
         &LibraryConfiguration::follow_mode,
         SelectionFollowMode::now_playing);
-    expect_full(
+    expect_changed(
         &LibraryConfiguration::view_mode,
         LibraryViewMode::folder_structure);
-    expect_full(
+    expect_changed(
         &LibraryConfiguration::sort_direction,
         SortDirection::descending);
-    expect_full(&LibraryConfiguration::row_height_dip, 31);
-    expect_full(&LibraryConfiguration::thumbnail_size_dip, 43);
-    expect_full(&LibraryConfiguration::artwork_region_percent, 56);
-    expect_full(&LibraryConfiguration::overscan_rows, 5);
-    expect_full(&LibraryConfiguration::prefetch_albums, 25);
-    expect_full(&LibraryConfiguration::artwork_cache_entries, 193);
-    expect_full(&LibraryConfiguration::artwork_cache_megabytes, 257);
-    expect_full(&LibraryConfiguration::animation_duration_ms, 361);
-    expect_full(&LibraryConfiguration::search_debounce_ms, 121);
-    expect_full(&LibraryConfiguration::show_thumbnails, false);
-    expect_full(&LibraryConfiguration::show_year, false);
-    expect_full(&LibraryConfiguration::show_track_count, false);
-    expect_full(&LibraryConfiguration::animation_enabled, false);
-    expect_full(&LibraryConfiguration::wrap_cover_navigation, true);
-    expect_full(&LibraryConfiguration::artwork_table_gap_dip, 1);
-    expect_full(
+    expect_changed(&LibraryConfiguration::row_height_dip, 31);
+    expect_changed(&LibraryConfiguration::thumbnail_size_dip, 43);
+    expect_changed(&LibraryConfiguration::artwork_region_percent, 56);
+    expect_changed(&LibraryConfiguration::overscan_rows, 5);
+    expect_changed(&LibraryConfiguration::prefetch_albums, 25);
+    expect_changed(&LibraryConfiguration::artwork_cache_entries, 193);
+    expect_changed(&LibraryConfiguration::artwork_cache_megabytes, 257);
+    expect_changed(&LibraryConfiguration::search_debounce_ms, 121);
+    expect_changed(&LibraryConfiguration::show_thumbnails, false);
+    expect_changed(&LibraryConfiguration::show_year, false);
+    expect_changed(&LibraryConfiguration::show_track_count, false);
+    expect_changed(&LibraryConfiguration::wrap_cover_navigation, true);
+    expect_changed(&LibraryConfiguration::artwork_table_gap_dip, 1);
+    expect_changed(&LibraryConfiguration::search_toolbar_height_dip, 40);
+    expect_changed(&LibraryConfiguration::single_cover_size_percent, 90);
+    expect_changed(
+        &LibraryConfiguration::artwork_border_weight,
+        artwork_frame_style::BorderWeight::bold);
+    expect_changed(
+        &LibraryConfiguration::artwork_shadow_depth,
+        artwork_frame_style::ShadowDepth::strong);
+    expect_changed(
+        &LibraryConfiguration::artwork_border_tone,
+        artwork_frame_style::BorderTone::adaptive_contrast);
+    expect_changed(
+        &LibraryConfiguration::table_column_width_profile,
+        table_interaction_policy::pack_width_profile(
+            table_interaction_policy::default_column_weights));
+    expect_changed(&LibraryConfiguration::marquee_hover_delay_ms, 1100);
+    expect_changed(
         &LibraryConfiguration::background_source,
         background_policy::SourceMode::custom_raster);
-    expect_full(
+    expect_changed(
         &LibraryConfiguration::background_path_utf8,
         std::string("C:\\configured.gif"));
-    expect_full(&LibraryConfiguration::background_tint_percent, 25);
-    expect_full(&LibraryConfiguration::background_scrim_percent, 35);
-    expect_full(&LibraryConfiguration::background_reduced_motion, true);
-    expect_full(&LibraryConfiguration::console_diagnostics, true);
+    expect_changed(&LibraryConfiguration::background_tint_percent, 25);
+    expect_changed(&LibraryConfiguration::background_scrim_percent, 35);
+    expect_changed(&LibraryConfiguration::background_reduced_motion, true);
+    expect_changed(&LibraryConfiguration::console_diagnostics, true);
+
+    auto mode = current;
+    mode.render_mode = RenderMode::mosaic_wall;
+    mode.normalize();
+    const auto mode_work = effects::classify(current, mode);
+    expect(
+        mode_work.sync_render_mode && mode_work.invalidate_stage &&
+            mode_work.advance_artwork_generation &&
+            mode_work.schedule_artwork &&
+            !mode_work.rebuild_projection &&
+            !mode_work.reload_background_media &&
+            !mode_work.update_timer,
+        "mode changes synchronize presentation without rebuilding the library");
+
+    auto follow = current;
+    follow.follow_mode = SelectionFollowMode::now_playing;
+    follow.normalize();
+    const auto follow_work = effects::classify(current, follow);
+    expect(
+        follow_work.refresh_follow_target &&
+            !follow_work.invalidate_stage &&
+            !follow_work.invalidate_table &&
+            !follow_work.invalidate_browser &&
+            !follow_work.invalidate_full &&
+            !follow_work.schedule_artwork,
+        "follow changes refresh only the authoritative target");
+
+    auto view = current;
+    view.view_mode = LibraryViewMode::folder_structure;
+    view.normalize();
+    const auto view_work = effects::classify(current, view);
+    expect(
+        view_work.rebuild_projection &&
+            !view_work.reload_background_media &&
+            !view_work.update_timer &&
+            view_work.reset_marquee,
+        "view changes rebuild only the immutable projection");
+
+    auto row = current;
+    row.row_height_dip = 31;
+    row.normalize();
+    const auto row_work = effects::classify(current, row);
+    expect(
+        row_work.invalidate_table && row_work.reveal_selection &&
+            row_work.advance_artwork_generation &&
+            row_work.schedule_artwork &&
+            row_work.reset_marquee &&
+            !row_work.invalidate_browser &&
+            !row_work.invalidate_full,
+        "table geometry updates only the virtual table working set");
+
+    const auto exact_stage_only = [](const effects::WorkPlan& plan) {
+        return plan.changed && plan.invalidate_stage &&
+               !plan.invalidate_table &&
+               !plan.invalidate_browser &&
+               !plan.invalidate_full &&
+               !plan.sync_render_mode &&
+               !plan.refresh_follow_target &&
+               !plan.reload_background_media &&
+               !plan.update_artwork_budget &&
+               !plan.rebuild_projection &&
+               !plan.prepare_album_art &&
+               !plan.request_album_art_owner &&
+               !plan.update_timer &&
+               !plan.reveal_selection &&
+               !plan.advance_artwork_generation &&
+               !plan.schedule_artwork &&
+               !plan.reset_marquee &&
+               !plan.reset_diagnostics;
+    };
+    const auto exact_table_only = [](
+        const effects::WorkPlan& plan,
+        bool resets_marquee) {
+        return plan.changed && !plan.invalidate_stage &&
+               plan.invalidate_table &&
+               !plan.invalidate_browser &&
+               !plan.invalidate_full &&
+               !plan.sync_render_mode &&
+               !plan.refresh_follow_target &&
+               !plan.reload_background_media &&
+               !plan.update_artwork_budget &&
+               !plan.rebuild_projection &&
+               !plan.prepare_album_art &&
+               !plan.request_album_art_owner &&
+               !plan.update_timer &&
+               !plan.reveal_selection &&
+               !plan.advance_artwork_generation &&
+               !plan.schedule_artwork &&
+               plan.reset_marquee == resets_marquee &&
+               !plan.reset_diagnostics;
+    };
+
+    const auto expect_geometry_reset =
+        [&current](auto member, const auto& replacement) {
+            auto changed = current;
+            changed.*member = replacement;
+            changed.normalize();
+            expect(
+                effects::classify(current, changed).reset_marquee,
+                "title-cell geometry changes reset hovered marquee ownership");
+        };
+    expect_geometry_reset(&LibraryConfiguration::thumbnail_size_dip, 43);
+    expect_geometry_reset(&LibraryConfiguration::artwork_table_gap_dip, 1);
+    expect_geometry_reset(&LibraryConfiguration::show_thumbnails, false);
+    expect_geometry_reset(&LibraryConfiguration::show_year, false);
+    expect_geometry_reset(&LibraryConfiguration::show_track_count, false);
+    expect_geometry_reset(
+        &LibraryConfiguration::sort_direction,
+        SortDirection::descending);
+
+    expect(
+        exact_stage_only(effects::classify(current, glass)),
+        "glass composition never restarts marquee or animation timing");
+
+    auto tint = current;
+    tint.background_tint_percent = 25;
+    tint.normalize();
+    expect(
+        exact_stage_only(effects::classify(current, tint)),
+        "tint composition never restarts marquee or animation timing");
+
+    auto column_widths = current;
+    column_widths.table_column_width_profile =
+        table_interaction_policy::pack_width_profile(
+            table_interaction_policy::default_column_weights);
+    column_widths.normalize();
+    expect(
+        exact_table_only(
+            effects::classify(current, column_widths), true),
+        "column widths invalidate only the virtual table with no heavy work");
+
+    auto marquee_dwell = current;
+    marquee_dwell.marquee_hover_delay_ms = 1100;
+    marquee_dwell.normalize();
+    expect(
+        exact_table_only(
+            effects::classify(current, marquee_dwell), true),
+        "marquee dwell resets one hovered-row policy with no heavy work");
+
+
+    auto cover_size = current;
+    cover_size.single_cover_size_percent = 90;
+    cover_size.normalize();
+    expect(
+        exact_stage_only(effects::classify(current, cover_size)),
+        "Single Cover visual size performs exactly one stage repaint");
+
+    auto border = current;
+    border.artwork_border_weight =
+        artwork_frame_style::BorderWeight::bold;
+    border.normalize();
+    expect(
+        exact_stage_only(effects::classify(current, border)),
+        "border weight changes only draw-time stage composition");
+
+    auto shadow = current;
+    shadow.artwork_shadow_depth =
+        artwork_frame_style::ShadowDepth::strong;
+    shadow.normalize();
+    expect(
+        exact_stage_only(effects::classify(current, shadow)),
+        "shadow depth changes only draw-time stage composition");
+
+    auto tone = current;
+    tone.artwork_border_tone =
+        artwork_frame_style::BorderTone::adaptive_contrast;
+    tone.normalize();
+    expect(
+        exact_stage_only(effects::classify(current, tone)),
+        "border tone changes only draw-time stage composition");
+
+    auto combined_frame = cover_size;
+    combined_frame.artwork_border_weight =
+        artwork_frame_style::BorderWeight::heavy;
+    combined_frame.artwork_shadow_depth =
+        artwork_frame_style::ShadowDepth::deep;
+    combined_frame.artwork_border_tone =
+        artwork_frame_style::BorderTone::dark_neutral;
+    combined_frame.normalize();
+    expect(
+        exact_stage_only(
+            effects::classify(current, combined_frame)),
+        "combined size and frame changes retain the exact stage-only union");
+
+    auto mosaic_current = current;
+    mosaic_current.render_mode = RenderMode::mosaic_wall;
+    mosaic_current.normalize();
+    auto mosaic_size = mosaic_current;
+    mosaic_size.single_cover_size_percent = 90;
+    mosaic_size.normalize();
+    const auto dormant_size_work =
+        effects::classify(mosaic_current, mosaic_size);
+    expect(
+        dormant_size_work.changed &&
+            !dormant_size_work.invalidate_stage &&
+            !dormant_size_work.invalidate_table &&
+            !dormant_size_work.invalidate_browser &&
+            !dormant_size_work.invalidate_full &&
+            !dormant_size_work.advance_artwork_generation &&
+            !dormant_size_work.schedule_artwork,
+        "Single Cover size persists without runtime work in Mosaic mode");
+
+    auto search_toolbar = current;
+    search_toolbar.search_toolbar_height_dip = 40;
+    search_toolbar.normalize();
+    const auto search_toolbar_work =
+        effects::classify(current, search_toolbar);
+    expect(
+        search_toolbar_work.changed &&
+            search_toolbar_work.invalidate_browser &&
+            search_toolbar_work.reveal_selection &&
+            search_toolbar_work.advance_artwork_generation &&
+            search_toolbar_work.schedule_artwork &&
+            !search_toolbar_work.invalidate_stage &&
+            !search_toolbar_work.invalidate_table &&
+            !search_toolbar_work.invalidate_full &&
+            !search_toolbar_work.sync_render_mode &&
+            !search_toolbar_work.refresh_follow_target &&
+            !search_toolbar_work.reload_background_media &&
+            !search_toolbar_work.update_artwork_budget &&
+            !search_toolbar_work.rebuild_projection &&
+            !search_toolbar_work.prepare_album_art &&
+            !search_toolbar_work.update_timer &&
+            search_toolbar_work.reset_marquee &&
+            !search_toolbar_work.reset_diagnostics,
+        "search-toolbar geometry performs only one bounded browser and artwork update");
+
+    auto search_toolbar_and_glass = search_toolbar;
+    search_toolbar_and_glass.glass_strength_percent = 60;
+    search_toolbar_and_glass.normalize();
+    const auto combined_layout_work =
+        effects::classify(current, search_toolbar_and_glass);
+    expect(
+        combined_layout_work.invalidate_browser &&
+            combined_layout_work.invalidate_stage &&
+            !combined_layout_work.invalidate_table &&
+            !combined_layout_work.invalidate_full &&
+            !combined_layout_work.prepare_album_art &&
+            !combined_layout_work.reload_background_media &&
+            !combined_layout_work.rebuild_projection &&
+            !combined_layout_work.update_timer,
+        "independent search-toolbar and glass changes keep the exact union of effects");
+
+    auto split = current;
+    split.artwork_region_percent = 56;
+    split.normalize();
+    const auto split_work = effects::classify(current, split);
+    expect(
+        split_work.invalidate_full && split_work.reveal_selection &&
+            !split_work.invalidate_browser &&
+            split_work.advance_artwork_generation &&
+            split_work.schedule_artwork &&
+            !split_work.rebuild_projection &&
+            !split_work.reload_background_media &&
+            !split_work.update_timer &&
+            split_work.reset_marquee,
+        "split changes relayout without rebuilding metadata or media");
+
+    auto cache = current;
+    cache.artwork_cache_entries = 193;
+    cache.normalize();
+    const auto cache_work = effects::classify(current, cache);
+    expect(
+        cache_work.update_artwork_budget && cache_work.invalidate_full &&
+            cache_work.advance_artwork_generation &&
+            cache_work.schedule_artwork &&
+            !cache_work.rebuild_projection &&
+            !cache_work.reset_marquee,
+        "cache changes update only bounded artwork admission");
+
+    auto custom = current;
+    custom.background_source =
+        background_policy::SourceMode::custom_raster;
+    custom.normalize();
+    const auto source_work = effects::classify(current, custom);
+    expect(
+        source_work.reload_background_media && source_work.update_timer &&
+            source_work.invalidate_stage &&
+            !source_work.prepare_album_art &&
+            !source_work.request_album_art_owner &&
+            !source_work.update_artwork_budget &&
+            !source_work.rebuild_projection &&
+            !source_work.schedule_artwork,
+        "custom-source changes touch only bounded background media state");
+
+    const auto owner_recovery_work =
+        effects::classify(custom, current);
+    expect(
+        owner_recovery_work.changed &&
+            owner_recovery_work.invalidate_stage &&
+            owner_recovery_work.reload_background_media &&
+            owner_recovery_work.update_timer &&
+            owner_recovery_work.prepare_album_art &&
+            owner_recovery_work.request_album_art_owner &&
+            !owner_recovery_work.update_artwork_budget &&
+            !owner_recovery_work.rebuild_projection &&
+            !owner_recovery_work.advance_artwork_generation &&
+            !owner_recovery_work.schedule_artwork,
+        "switching to album artwork alone authorizes one bounded owner recovery");
+
+    auto dormant_path = current;
+    dormant_path.background_path_utf8 = "C:\\dormant.gif";
+    dormant_path.normalize();
+    const auto dormant_path_work =
+        effects::classify(current, dormant_path);
+    expect(
+        dormant_path_work.changed &&
+            !dormant_path_work.invalidate_stage &&
+            !dormant_path_work.reload_background_media &&
+            !dormant_path_work.update_timer,
+        "a dormant custom path is persisted without runtime work");
+
+    auto custom_blur = custom;
+    custom_blur.album_art_blur_percent = 50;
+    custom_blur.normalize();
+    const auto dormant_blur_work =
+        effects::classify(custom, custom_blur);
+    expect(
+        dormant_blur_work.changed &&
+            !dormant_blur_work.invalidate_stage &&
+            !dormant_blur_work.prepare_album_art &&
+            !dormant_blur_work.reload_background_media &&
+            !dormant_blur_work.update_timer,
+        "album-art blur stays dormant while custom media is authoritative");
+
+    auto custom_motion = custom;
+    custom_motion.background_reduced_motion = true;
+    custom_motion.normalize();
+    const auto motion_work = effects::classify(custom, custom_motion);
+    expect(
+        motion_work.invalidate_stage && motion_work.update_timer &&
+            !motion_work.reload_background_media &&
+            !motion_work.rebuild_projection,
+        "reduced motion updates only active custom-media timing");
 }
 
 void test_console_diagnostics_policy() {
@@ -502,17 +1082,30 @@ void test_console_diagnostics_policy() {
 void test_background_policy() {
     using namespace samuel::library_visualizer::background_policy;
 
-    const auto defaults = compose(
-        static_cast<std::int32_t>(SourceMode::album_material),
+    const auto migrated_legacy = compose(
+        0,
         true,
         100,
         100);
     expect(
-        !defaults.draw_custom_raster &&
-            defaults.source == SourceMode::album_material &&
-            defaults.tint_alpha == 0U &&
-            defaults.scrim_alpha == 0U,
-        "album material remains the legacy/default stage");
+        !migrated_legacy.draw_custom_raster &&
+            migrated_legacy.draw_album_art &&
+            migrated_legacy.source == SourceMode::album_art_backdrop &&
+            migrated_legacy.tint_alpha == 148U &&
+            migrated_legacy.scrim_alpha == 0U &&
+            migrated_legacy.glass_alpha == 0U,
+        "retired source zero migrates to the artwork backdrop");
+
+    const auto glass = compose(
+        static_cast<std::int32_t>(SourceMode::album_art_backdrop),
+        false,
+        0,
+        100,
+        100);
+    expect(
+        glass.draw_album_art && !glass.draw_custom_raster &&
+            glass.glass_alpha == 112U && glass.scrim_alpha == 0U,
+        "maximum glass preserves more than half of the artwork signal");
 
     const auto failed_custom = compose(
         static_cast<std::int32_t>(SourceMode::custom_raster),
@@ -521,8 +1114,10 @@ void test_background_policy() {
         100);
     expect(
         !failed_custom.draw_custom_raster &&
-            failed_custom.source == SourceMode::album_material,
-        "invalid custom media falls back to album material");
+            !failed_custom.draw_album_art &&
+            failed_custom.source == SourceMode::custom_raster &&
+            failed_custom.tint_alpha == 0U,
+        "invalid custom media preserves its user-facing source selection");
 
     for (const auto tint : {
              std::numeric_limits<std::int32_t>::min(),
@@ -548,10 +1143,11 @@ void test_background_policy() {
                 scrim);
             expect(
                 plan.draw_custom_raster &&
+                    !plan.draw_album_art &&
+                    plan.source == SourceMode::custom_raster &&
+                    plan.glass_alpha == 0U &&
                     plan.tint_alpha <= 148U &&
-                    plan.scrim_alpha <= 184U &&
-                    plan.vignette_alpha >= 20U &&
-                    plan.vignette_alpha <= 86U,
+                    plan.scrim_alpha <= 184U,
                 "custom media readability stays bounded");
         }
     }
@@ -581,6 +1177,178 @@ void test_background_policy() {
 void test_album_art_backdrop_policy() {
     namespace backdrop =
         samuel::library_visualizer::album_art_backdrop_policy;
+
+    const auto no_blur = backdrop::blur_plan(0);
+    const auto normal_blur = backdrop::blur_plan(40);
+    const auto near_maximum_blur = backdrop::blur_plan(99);
+    const auto complete_blur = backdrop::blur_plan(100);
+    expect(
+        no_blur.operation == backdrop::BlurOperation::none &&
+            no_blur.radius_pixels == 0 && no_blur.passes == 0 &&
+            normal_blur.operation == backdrop::BlurOperation::box &&
+            normal_blur.radius_pixels == 15 &&
+            normal_blur.passes == backdrop::box_blur_passes &&
+            near_maximum_blur.operation ==
+                backdrop::BlurOperation::box &&
+            near_maximum_blur.radius_pixels == 36 &&
+            near_maximum_blur.passes == backdrop::box_blur_passes &&
+            complete_blur.operation ==
+                backdrop::BlurOperation::complete_diffusion &&
+            complete_blur.radius_pixels == 0 &&
+            complete_blur.passes == 1,
+        "blur endpoints preserve no-op, established box blur, and complete diffusion semantics");
+
+    bool every_interior_blur_uses_a_derivative = true;
+    for (int blur = 1; blur < backdrop::percent_max; ++blur) {
+        every_interior_blur_uses_a_derivative =
+            every_interior_blur_uses_a_derivative &&
+            backdrop::presentation_mode(blur) ==
+                backdrop::PresentationMode::prepared_derivative;
+    }
+    expect(
+        backdrop::presentation_mode(0) ==
+                backdrop::PresentationMode::exact_resident &&
+            backdrop::presentation_mode(100) ==
+                backdrop::PresentationMode::uniform_mean &&
+            every_interior_blur_uses_a_derivative,
+        "blur 0 is exact resident, blur 100 is uniform mean, and every 1-99 value uses a prepared derivative");
+
+    bool endpoints_schedule_no_preparation = true;
+    for (unsigned state = 0U; state < 64U; ++state) {
+        const bool exact_resident = (state & 1U) != 0U;
+        const bool encoded_available = (state & 2U) != 0U;
+        const bool encoded_failed = (state & 4U) != 0U;
+        const bool pixels_available = (state & 8U) != 0U;
+        const bool capture_allowed = (state & 16U) != 0U;
+        const bool pixels_failed = (state & 32U) != 0U;
+        endpoints_schedule_no_preparation =
+            endpoints_schedule_no_preparation &&
+            backdrop::preparation_action(
+                0,
+                exact_resident,
+                encoded_available,
+                encoded_failed,
+                pixels_available,
+                capture_allowed,
+                pixels_failed) == backdrop::PreparationAction::none &&
+            backdrop::preparation_action(
+                100,
+                exact_resident,
+                encoded_available,
+                encoded_failed,
+                pixels_available,
+                capture_allowed,
+                pixels_failed) == backdrop::PreparationAction::none;
+    }
+    expect(
+        endpoints_schedule_no_preparation,
+        "direct endpoint presentation never schedules encoded, capture, or pixel derivative work");
+
+    bool encoded_owner_is_preferred = true;
+    bool capture_requires_allowed_exact_resident = true;
+    bool captured_owner_requests_pixel_worker = true;
+    bool pending_and_failed_owners_do_not_loop = true;
+    for (int blur = 1; blur < backdrop::percent_max; ++blur) {
+        encoded_owner_is_preferred =
+            encoded_owner_is_preferred &&
+            backdrop::preparation_action(
+                blur, true, true, false, true, true, false) ==
+                backdrop::PreparationAction::request_encoded;
+        capture_requires_allowed_exact_resident =
+            capture_requires_allowed_exact_resident &&
+            backdrop::preparation_action(
+                blur, true, false, false, false, true, false) ==
+                backdrop::PreparationAction::capture_pixels &&
+            backdrop::preparation_action(
+                blur, true, true, true, false, true, false) ==
+                backdrop::PreparationAction::capture_pixels &&
+            backdrop::preparation_action(
+                blur, true, false, false, false, false, false) ==
+                backdrop::PreparationAction::none &&
+            backdrop::preparation_action(
+                blur, false, false, false, false, true, false) ==
+                backdrop::PreparationAction::none;
+        captured_owner_requests_pixel_worker =
+            captured_owner_requests_pixel_worker &&
+            backdrop::preparation_action(
+                blur, true, false, false, true, false, false) ==
+                backdrop::PreparationAction::request_pixels &&
+            backdrop::preparation_action(
+                blur, true, true, true, true, true, false) ==
+                backdrop::PreparationAction::request_pixels;
+        pending_and_failed_owners_do_not_loop =
+            pending_and_failed_owners_do_not_loop &&
+            backdrop::preparation_action(
+                blur, true, false, false, false, false, false) ==
+                backdrop::PreparationAction::none &&
+            backdrop::preparation_action(
+                blur, true, true, true, false, false, false) ==
+                backdrop::PreparationAction::none &&
+            backdrop::preparation_action(
+                blur, true, false, false, false, true, true) ==
+                backdrop::PreparationAction::none &&
+            backdrop::preparation_action(
+                blur, true, false, false, true, true, true) ==
+                backdrop::PreparationAction::none;
+    }
+    expect(
+        encoded_owner_is_preferred,
+        "an accepted encoded owner always wins over captured pixels for every derivative blur");
+    expect(
+        capture_requires_allowed_exact_resident,
+        "an absent encoded owner captures pixels only from an exact resident at the allowed settled or explicit boundary");
+    expect(
+        captured_owner_requests_pixel_worker,
+        "a captured owner requests the pixel worker and replaces a failed encoded route");
+    expect(
+        pending_and_failed_owners_do_not_loop,
+        "unchanged or pending closed capture boundaries and remembered owner failures schedule no retry loop");
+
+    const auto maximum_capture_working_size = backdrop::working_size(
+        backdrop::maximum_decoded_capture_edge,
+        backdrop::maximum_decoded_capture_edge);
+    expect(
+        backdrop::maximum_decoded_capture_edge <= 2048U &&
+            backdrop::maximum_decoded_capture_pixels <=
+                2048ULL * 2048ULL &&
+            backdrop::maximum_decoded_capture_pixels ==
+                static_cast<std::uint64_t>(
+                    backdrop::maximum_decoded_capture_edge) *
+                backdrop::maximum_decoded_capture_edge &&
+            backdrop::working_dimension <= 768U &&
+            backdrop::working_pixels <= 768ULL * 768ULL &&
+            backdrop::working_pixels ==
+                static_cast<std::uint64_t>(
+                    backdrop::working_dimension) *
+                backdrop::working_dimension &&
+            maximum_capture_working_size.valid() &&
+            maximum_capture_working_size.width <=
+                backdrop::working_dimension &&
+            maximum_capture_working_size.height <=
+                backdrop::working_dimension,
+        "decoded capture remains at most 2048 and every worker derivative remains at most 768 per edge");
+
+    std::array<std::uint32_t, 4> argb{{
+        0x10203040U, 0x50607080U, 0x90A0B0C0U, 0xD0E0F000U}};
+    expect(
+        backdrop::diffuse_argb_completely(argb.data(), argb.size()) &&
+            std::all_of(
+                argb.begin(),
+                argb.end(),
+                [](std::uint32_t pixel) noexcept {
+                    return pixel == 0x70809060U;
+                }),
+        "complete blur mean-fills every premultiplied ARGB pixel without spatial detail");
+    std::uint32_t sentinel = 0xA1B2C3D4U;
+    expect(
+        !backdrop::diffuse_argb_completely(nullptr, 1U) &&
+            !backdrop::diffuse_argb_completely(&sentinel, 0U) &&
+            !backdrop::diffuse_argb_completely(
+                &sentinel,
+                static_cast<std::size_t>(
+                    backdrop::working_pixels + 1U)) &&
+            sentinel == 0xA1B2C3D4U,
+        "complete blur rejects null, empty, and over-budget hostile boundaries without mutation");
 
     const backdrop::Key prepared{
         11U, 21U, 31U, 41U, 40};
@@ -809,6 +1577,47 @@ void test_empty_single_and_identity() {
             well_formed_utf16(safe_album->artist) &&
             well_formed_utf16(safe_album->album),
         "symbol-heavy metadata remains bounded and malformed UTF-16 is repaired");
+}
+
+void test_library_capacity_overflow() {
+    using namespace samuel::library_visualizer;
+
+    auto source = make_library(max_library_albums);
+    const auto exact = LibrarySnapshot::build(source);
+    expect(
+        exact.snapshot &&
+            exact.snapshot->size() == max_library_albums &&
+            exact.report.input_count == max_library_albums &&
+            exact.report.accepted_count == max_library_albums &&
+            !exact.report.truncated && !exact.report.failed,
+        "the exact 250,000-album cap publishes one complete snapshot");
+
+    const auto retained = exact.snapshot;
+    AlbumInput overflow;
+    overflow.stable_id =
+        static_cast<std::uint64_t>(max_library_albums) + 1U;
+    overflow.artist = L"Overflow artist";
+    overflow.album = L"Overflow album";
+    overflow.track_count = 1U;
+    source.push_back(std::move(overflow));
+    const auto rejected = LibrarySnapshot::build(source);
+    expect(
+        !rejected.snapshot && rejected.report.failed &&
+            rejected.report.truncated &&
+            rejected.report.input_count == max_library_albums + 1U &&
+            rejected.report.accepted_count == 0U,
+        "album cap+1 fails closed without publishing a 250,000-row prefix");
+
+    const auto* retained_selection =
+        retained ? retained->album(max_library_albums - 1U) : nullptr;
+    expect(
+        retained && retained->size() == max_library_albums &&
+            retained_selection &&
+            retained_selection->stable_id == max_library_albums &&
+            stage_policy::should_render(
+                retained->size(), max_library_albums - 1U),
+        "a rejected overflow generation leaves the previous coherent "
+        "snapshot and selected album intact");
 }
 
 void test_snapshot_cancellation() {
@@ -1127,6 +1936,9 @@ void test_virtualization_and_resources() {
                 for (const auto overscan : hostile) {
                     const auto window =
                         calculate(total, first, visible, overscan);
+                    const auto preserved =
+                        calculate_preserving_first(
+                            total, first, visible, overscan);
                     expect(
                         window.render_begin <= window.first_visible &&
                             window.first_visible <= window.visible_end &&
@@ -1136,6 +1948,21 @@ void test_virtualization_and_resources() {
                     expect(
                         window.render_count() <= total,
                         "virtual row count cannot overflow");
+                    expect(
+                        preserved.render_begin <=
+                                preserved.first_visible &&
+                            preserved.first_visible <=
+                                preserved.visible_end &&
+                            preserved.visible_end <=
+                                preserved.render_end &&
+                            preserved.render_end <= total,
+                        "hostile preserve-first paint window remains ordered and bounded");
+                    expect(
+                        (total == 0U || visible == 0U)
+                            ? preserved.visible_count() == 0U
+                            : preserved.first_visible ==
+                                  std::min(first, total - 1U),
+                        "paint capacity never reclamps an authoritative first row");
                 }
                 const auto maximum =
                     maximum_first_row(total, visible);
@@ -1161,6 +1988,18 @@ void test_virtualization_and_resources() {
             }
         }
     }
+
+    const auto navigation_tail = calculate(100U, 90U, 10U, 8U);
+    const auto painted_tail =
+        calculate_preserving_first(100U, 90U, 11U, 8U);
+    expect(
+        navigation_tail.first_visible == 90U &&
+            navigation_tail.visible_count() == 10U &&
+            painted_tail.first_visible == 90U &&
+            painted_tail.visible_end == 100U &&
+            painted_tail.render_begin == 82U &&
+            painted_tail.render_end == 100U,
+        "one clipped paint row preserves complete-row end navigation without requesting an offscreen predecessor");
 
     using namespace resource_policy;
     expect(
@@ -1192,11 +2031,8 @@ void test_virtualization_and_resources() {
 void test_render_modes() {
     using namespace samuel::library_visualizer;
     using namespace render_mode_state;
-    const std::array<RenderMode, 5> modes{
+    const std::array<RenderMode, 2> modes{
         RenderMode::single_cover,
-        RenderMode::binder_flip,
-        RenderMode::cover_flow,
-        RenderMode::shelf,
         RenderMode::mosaic_wall};
     for (const auto mode : modes) {
         const auto value = policy(mode);
@@ -1223,25 +2059,24 @@ void test_render_modes() {
         "cover navigation wraps or saturates without signed overflow");
 
     State state;
-    state.mode = RenderMode::binder_flip;
+    state.mode = RenderMode::mosaic_wall;
     state = normalize(state, 10U);
-    state = navigate(state, 10U, 1, false, true);
     expect(
-        state.focused_album == 1U && state.transitioning &&
-            state.transition_from == 0U &&
-            state.transition_to == 1U,
-        "binder navigation starts one coherent transition");
-    state = advance(
-        state,
-        10U,
-        std::numeric_limits<float>::quiet_NaN());
+        state.focused_album == 0U,
+        "a nonempty cold projection adopts its first album without input");
+    state = navigate(state, 10U, 1, false);
     expect(
-        state.transition_progress == 0.0f,
-        "nonfinite animation delta cannot corrupt state");
-    state = advance(state, 10U, 1.0f);
+        state.focused_album == 1U && state.generation == 1U,
+        "mosaic navigation immediately publishes one coherent focus");
+    state = navigate(state, 10U, 100, false);
     expect(
-        !state.transitioning && state.transition_progress == 1.0f,
-        "completed animation collapses to one focused cover");
+        state.focused_album == 9U && state.generation == 2U,
+        "large input bursts saturate without queuing transitions");
+    state.mode = static_cast<RenderMode>(1);
+    state = normalize(state, 10U);
+    expect(
+        state.mode == RenderMode::single_cover,
+        "retired mode values normalize to the supported default");
     expect(
         normalize(state, 0U).focused_album == no_album,
         "empty library clears all render focus");
@@ -1249,6 +2084,37 @@ void test_render_modes() {
 
 void test_runtime_grouping_policy() {
     using namespace samuel::library_visualizer::runtime_policy;
+
+    expect(
+        source_handle_count_within_limit(
+            max_runtime_source_handles) &&
+            !source_handle_count_within_limit(
+                max_runtime_source_handles + 1U),
+        "runtime source handles accept the exact cap and reject cap+1");
+    expect(
+        can_add_unique_album(max_runtime_unique_albums - 1U) &&
+            !can_add_unique_album(max_runtime_unique_albums),
+        "runtime grouping accepts the exact unique-album cap and rejects "
+        "the first omitted album");
+    expect(
+        can_add_album_track(max_runtime_album_tracks - 1U) &&
+            !can_add_album_track(max_runtime_album_tracks),
+        "runtime grouping accepts exactly 256 unique tracks and rejects "
+        "track 257 instead of materializing a partial selection");
+    expect(
+        refresh_unavailable_after_build(false, true) &&
+            refresh_unavailable_after_build(true, true),
+        "a failed replacement exposes unavailable refresh state while the "
+        "coherent library remains usable");
+    expect(
+        refresh_unavailable_after_publish(true, 40U, 41U),
+        "publishing a retained older generation cannot hide a failed latest "
+        "refresh");
+    expect(
+        !refresh_unavailable_after_publish(true, 41U, 41U) &&
+            !refresh_unavailable_after_publish(false, 40U, 41U),
+        "only publication of the latest coherent replacement clears its "
+        "unavailable state");
 
     expect(
         is_valid_musicbrainz_release_id(
@@ -1771,6 +2637,7 @@ int main() {
     test_gpu_artwork_frame_index_policy();
     test_extended_media_routing_contract();
     test_worker_built_track_index();
+    test_library_capacity_overflow();
     if (failures != 0U) {
         std::cerr << failures << " of " << assertions
                   << " library-core assertions failed.\n";
@@ -1778,6 +2645,6 @@ int main() {
     }
     std::cout << "Passed " << assertions
               << " deterministic library-core assertions, including "
-                 "100,000 albums.\n";
+                 "100,000-album scale and the 250,000-album exact cap.\n";
     return 0;
 }

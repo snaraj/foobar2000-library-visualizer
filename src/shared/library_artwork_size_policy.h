@@ -7,10 +7,31 @@
 #include "library_visual_style.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 
 namespace samuel::library_visualizer::artwork_size_policy {
+
+// Seven direct visual presets. One hundred percent deliberately remains the
+// existing maximum Single Cover geometry and the decode/cache target; smaller
+// choices scale only the draw and hit-test rectangle.
+inline constexpr std::array<int, 7> single_cover_size_percent{
+    40, 50, 60, 70, 80, 90, 100};
+inline constexpr int default_single_cover_size_percent = 100;
+
+inline constexpr int normalize_single_cover_size_percent(
+    int value) noexcept {
+    const int bounded = std::clamp(
+        value,
+        single_cover_size_percent.front(),
+        single_cover_size_percent.back());
+    constexpr int step = 10;
+    const int offset =
+        bounded - single_cover_size_percent.front();
+    return single_cover_size_percent.front() +
+           ((offset + step / 2) / step) * step;
+}
 
 struct StageMetrics {
     double cover_extent_px = 0.0;
@@ -20,6 +41,17 @@ struct StageMetrics {
 
 inline double finite_nonnegative(double value) noexcept {
     return std::isfinite(value) && value > 0.0 ? value : 0.0;
+}
+inline double single_cover_display_extent(
+    double maximum_extent_px,
+    int configured_percent) noexcept {
+    const auto maximum = finite_nonnegative(maximum_extent_px);
+    const int percent =
+        normalize_single_cover_size_percent(configured_percent);
+    // Preserve the current/default geometry bit-for-bit.
+    return percent == default_single_cover_size_percent
+               ? maximum
+               : maximum * static_cast<double>(percent) / 100.0;
 }
 
 // Mirrors the maximum square actually drawn by each stage renderer. The
@@ -51,38 +83,6 @@ inline StageMetrics stage_metrics(
                     visual_style::
                         single_cover_vertical_reserve_dip *
                         scale));
-        break;
-    case RenderMode::binder_flip: {
-        result.columns = 2U;
-        result.rows = 2U;
-        const auto page_height =
-            std::max(0.0, height - 18.0 * scale);
-        const auto page_width = std::max(
-            0.0,
-            std::min(
-                width - 34.0 * scale,
-                page_height * 1.42));
-        const auto gutter = 12.0 * scale;
-        result.cover_extent_px = std::max(
-            0.0,
-            std::min(
-                (page_width - gutter * 3.0) * 0.5,
-                (page_height - gutter * 3.0) * 0.5));
-        break;
-    }
-    case RenderMode::cover_flow:
-        result.cover_extent_px = std::max(
-            0.0,
-            std::min(
-                height - 18.0 * scale,
-                width * 0.46));
-        break;
-    case RenderMode::shelf:
-        result.cover_extent_px = std::max(
-            0.0,
-            std::min(
-                height - 24.0 * scale,
-                width * 0.25));
         break;
     case RenderMode::mosaic_wall: {
         const auto area_width =

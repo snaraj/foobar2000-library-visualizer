@@ -30,6 +30,11 @@ inline constexpr std::size_t max_track_key_characters = 4096U;
 inline constexpr std::size_t max_encoded_metadata_bytes = 131072U;
 inline constexpr std::int32_t max_disc_number = 999;
 inline constexpr std::int32_t max_track_number = 99999;
+static_assert(
+    max_runtime_input_handles ==
+    runtime_policy::max_runtime_source_handles);
+static_assert(
+    max_release_tracks == runtime_policy::max_runtime_album_tracks);
 
 struct TrackMetadata {
     metadb_handle_ptr handle;
@@ -548,6 +553,19 @@ std::uint64_t unique_token(
     return 0U;
 }
 
+void fail_runtime_capacity_overflow(
+    RuntimeLibrary& output,
+    std::size_t input_count) noexcept {
+    output.snapshot.reset();
+    output.albums.clear();
+    output.token_to_runtime.clear();
+    output.track_to_runtime.discard();
+    output.report = {};
+    output.report.input_count = input_count;
+    output.report.truncated = true;
+    output.report.failed = true;
+}
+
 } // namespace
 
 std::shared_ptr<const RuntimeLibrary> build_runtime_library(
@@ -565,10 +583,13 @@ std::shared_ptr<const RuntimeLibrary> build_runtime_library(
         auto output = std::make_shared<RuntimeLibrary>();
         output->generation = generation;
         try {
-            const auto scan_count =
-                std::min<std::size_t>(
-                    handles.get_count(), max_runtime_input_handles);
-            bool truncated = handles.get_count() > scan_count;
+            const auto scan_count = handles.get_count();
+            if (!runtime_policy::source_handle_count_within_limit(
+                    scan_count)) {
+                fail_runtime_capacity_overflow(*output, scan_count);
+                return output;
+            }
+            bool capacity_overflow = false;
             std::vector<ReleaseAccumulator> groups;
             groups.reserve(std::min(
                 scan_count, max_library_albums));
@@ -681,10 +702,10 @@ std::shared_ptr<const RuntimeLibrary> build_runtime_library(
                                 auto found =
                                     group_lookup.find(grouping.value);
                                 if (found == group_lookup.end()) {
-                                    if (groups.size() >=
-                                        max_library_albums) {
-                                        truncated = true;
-                                        return true;
+                                    if (!runtime_policy::can_add_unique_album(
+                                            groups.size())) {
+                                        capacity_overflow = true;
+                                        return false;
                                     }
                                     const auto group_index =
                                         groups.size();
@@ -706,15 +727,15 @@ std::shared_ptr<const RuntimeLibrary> build_runtime_library(
                                     album,
                                     track,
                                     source_index);
-                                if (album.tracks.size() >=
-                                    max_release_tracks) {
-                                    truncated = true;
-                                    return true;
-                                }
                                 if (!album.track_keys
                                          .insert(track.track_key)
                                          .second) {
                                     return true;
+                                }
+                                if (!runtime_policy::can_add_album_track(
+                                        album.tracks.size())) {
+                                    capacity_overflow = true;
+                                    return false;
                                 }
                                 album.tracks.push_back({
                                     track.handle,
@@ -729,6 +750,11 @@ std::shared_ptr<const RuntimeLibrary> build_runtime_library(
                 if (!consumed) {
                     if (batch_cancelled || is_cancelled()) {
                         return {};
+                    }
+                    if (capacity_overflow) {
+                        fail_runtime_capacity_overflow(
+                            *output, scan_count);
+                        return output;
                     }
                     output->report.failed = true;
                     return output;
@@ -890,8 +916,6 @@ std::shared_ptr<const RuntimeLibrary> build_runtime_library(
             }
             output->snapshot = built.snapshot;
             output->report = built.report;
-            output->report.truncated =
-                output->report.truncated || truncated;
             if (!output->snapshot ||
                 output->snapshot->size() != output->albums.size() ||
                 output->token_to_runtime.size() !=

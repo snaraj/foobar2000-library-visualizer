@@ -176,6 +176,49 @@ bool GpuSceneResources::prepare_text(
     return true;
 }
 
+
+int GpuSceneResources::measure_text_width(
+    std::wstring_view text,
+    float pixel_size,
+    bool semibold) noexcept {
+    if (text.empty()) {
+        return 0;
+    }
+    if (text.size() >
+            static_cast<std::size_t>(
+                std::numeric_limits<UINT32>::max()) ||
+        !prepare_text(
+            pixel_size, GpuTextAlignment::leading, semibold)) {
+        return 0;
+    }
+    auto* format = find_text_format(
+        pixel_size, GpuTextAlignment::leading, semibold);
+    if (!format || !dwrite_factory_) {
+        return 0;
+    }
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+    constexpr float measurement_extent = 1048576.0F;
+    if (FAILED(dwrite_factory_->CreateTextLayout(
+            text.data(),
+            static_cast<UINT32>(text.size()),
+            format,
+            measurement_extent,
+            measurement_extent,
+            layout.GetAddressOf())) ||
+        !layout) {
+        return 0;
+    }
+    DWRITE_TEXT_METRICS metrics{};
+    if (FAILED(layout->GetMetrics(&metrics)) ||
+        !std::isfinite(metrics.widthIncludingTrailingWhitespace)) {
+        return 0;
+    }
+    return static_cast<int>(std::clamp<long>(
+        std::lround(std::ceil(std::max(
+            0.0F, metrics.widthIncludingTrailingWhitespace))),
+        0L,
+        static_cast<long>(std::numeric_limits<int>::max())));
+}
 IDWriteTextFormat* GpuSceneResources::find_text_format(
     float pixel_size,
     GpuTextAlignment alignment,

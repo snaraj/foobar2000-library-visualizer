@@ -65,6 +65,33 @@ inline VirtualWindow calculate(
         visible_end + after};
 }
 
+
+// Builds a bounded presentation window without moving its authoritative
+// first row. This is used when paint admits one clipped trailing row while
+// navigation remains based on complete rows; reclamping against the larger
+// paint capacity would otherwise pull an offscreen row into the viewport at
+// the end of the library.
+inline VirtualWindow calculate_preserving_first(
+    std::size_t total_rows,
+    std::size_t requested_first,
+    std::size_t visible_rows,
+    std::size_t overscan_rows) noexcept {
+    if (total_rows == 0U || visible_rows == 0U) {
+        return {};
+    }
+    const auto first = std::min(requested_first, total_rows - 1U);
+    const auto visible_count =
+        std::min(visible_rows, total_rows - first);
+    const auto visible_end = first + visible_count;
+    const auto before = std::min(overscan_rows, first);
+    const auto after = std::min(overscan_rows, total_rows - visible_end);
+    return {
+        first,
+        visible_end,
+        first - before,
+        visible_end + after};
+}
+
 inline std::size_t scroll_by_rows(
     std::size_t first_row,
     std::size_t total_rows,

@@ -186,6 +186,46 @@ function Get-MediaSignatureKind {
     return 'Unsupported'
 }
 
+$gifPath = Join-Path $fixtureRoot 'animated.gif'
+$stillPath = Join-Path $fixtureRoot 'still.bmp'
+$pngPath = Join-Path $fixtureRoot 'still.png'
+$videoPath = Join-Path $fixtureRoot 'loop.mp4'
+$fixturePaths = @{
+    'animated.gif' = $gifPath
+    'loop.mp4' = $videoPath
+    'still.bmp' = $stillPath
+    'still.png' = $pngPath
+}
+$fixtureManifest = Join-Path $fixtureRoot 'SHA256SUMS.txt'
+if (-not (Test-Path -LiteralPath $fixtureManifest -PathType Leaf)) {
+    throw "Bundled media checksum manifest is missing: $fixtureManifest"
+}
+$expectedFixtureHashes = @{}
+foreach ($line in Get-Content -LiteralPath $fixtureManifest) {
+    if ($line -notmatch '^([0-9A-Fa-f]{64}) [*]([A-Za-z0-9_.-]+)$') {
+        throw "Malformed bundled media checksum line: $line"
+    }
+    $name = $Matches[2]
+    if (-not $fixturePaths.ContainsKey($name) -or
+        $expectedFixtureHashes.ContainsKey($name)) {
+        throw "Unexpected or duplicate bundled media checksum: $name"
+    }
+    $expectedFixtureHashes[$name] = $Matches[1].ToUpperInvariant()
+}
+if ($expectedFixtureHashes.Count -ne $fixturePaths.Count) {
+    throw 'Bundled media checksum manifest is incomplete.'
+}
+foreach ($name in $fixturePaths.Keys) {
+    $required = $fixturePaths[$name]
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Required bundled media fixture is missing: $required"
+    }
+    $actual = (Get-FileHash -Algorithm SHA256 `
+        -LiteralPath $required).Hash
+    if ($actual -ne $expectedFixtureHashes[$name]) {
+        throw "Bundled media fixture hash mismatch: $name"
+    }
+}
 $msbuild = Find-MSBuild
 Write-Host 'Building: production media fixture probe'
 & $msbuild $project /m /t:Build `
@@ -198,18 +238,10 @@ if (-not (Test-Path -LiteralPath $probe -PathType Leaf)) {
     throw "Media fixture probe was not produced: $probe"
 }
 
-$gifPath = Join-Path $fixtureRoot 'animated.gif'
-$stillPath = Join-Path $fixtureRoot 'still.bmp'
-$videoPath = Join-Path $fixtureRoot 'loop.mp4'
-foreach ($required in @($gifPath, $stillPath, $videoPath)) {
-    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
-        throw "Required bundled media fixture is missing: $required"
-    }
-}
-
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) `
     ('library-visualizer-media-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tempRoot | Out-Null
+$reparseLink = $null
 try {
     $disguisedGifPath = Join-Path $tempRoot 'animated-gif-disguised.png'
     Copy-Item -LiteralPath $gifPath -Destination $disguisedGifPath
@@ -233,12 +265,32 @@ iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAACGFjVEwAAAADAAAAAM7tusAAAAAaZmNU
         $webpPath,
         [System.Convert]::FromBase64String($webpBase64))
 
+    # Exercise the production path authority boundary without resolving any
+    # network name. The local junction proves that every reparse component is
+    # rejected before the media worker receives a path.
+    $reparseTarget = Join-Path $tempRoot 'reparse-target'
+    New-Item -ItemType Directory -Path $reparseTarget | Out-Null
+    $reparseTargetMedia = Join-Path $reparseTarget 'still.bmp'
+    Copy-Item -LiteralPath $stillPath -Destination $reparseTargetMedia
+    $reparseLink = Join-Path $tempRoot 'reparse-link'
+    New-Item -ItemType Junction `
+        -Path $reparseLink -Target $reparseTarget | Out-Null
+    $reparseMedia = Join-Path $reparseLink 'still.bmp'
+
+    Invoke-MediaProbe `
+        -Arguments @(
+            '--path-security', $tempRoot, $stillPath, $reparseMedia) `
+        -Description 'production local-media path authority boundary'
     Invoke-MediaProbe `
         -Arguments @('--still-only', $stillPath) `
         -Description 'production still-image decoder'
     Invoke-MediaProbe `
         -Arguments @('--images-only', $gifPath, $apngPath) `
         -Description 'production animated GIF and APNG decoders'
+    Invoke-MediaProbe `
+        -Arguments @('--images-only', $gifPath, $pngPath) `
+        -Description 'production RGBA PNG decoder'
+
     if (Test-SystemWicDecoder -Path $webpPath) {
         Invoke-MediaProbe `
             -Arguments @('--images-only', $disguisedGifPath, $webpPath) `
@@ -327,6 +379,10 @@ iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAACGFjVEwAAAADAAAAAM7tusAAAAAaZmNU
     }
 }
 finally {
+    if ($reparseLink -and
+        (Test-Path -LiteralPath $reparseLink)) {
+        Remove-Item -LiteralPath $reparseLink -Force
+    }
     if (Test-Path -LiteralPath $tempRoot -PathType Container) {
         [System.IO.Directory]::Delete($tempRoot, $true)
     }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "background_media_types.h"
+#include "../shared/media_file_io.h"
 
 #include <windows.h>
 #include <objidl.h>
@@ -23,6 +24,11 @@ namespace samuel::library_visualizer {
 // Spaces and non-ASCII characters are preserved.
 BackgroundMediaType probe_background_media_file(
     const std::wstring& path) noexcept;
+// Internal authoritative overload. Raster callers may retain the exact bytes
+// used for signature/WIC classification and decode them without reopening.
+BackgroundMediaType probe_background_media_file(
+    const StableMediaFileRef& file,
+    std::vector<BYTE>* retained_raster_bytes = nullptr) noexcept;
 
 // Owns one bounded, fully decoded still image. Loading is transactional:
 // malformed/oversized input leaves the object empty.
@@ -103,6 +109,10 @@ public:
         const std::wstring& path,
         HWND notification_window,
         UINT notification_message);
+    bool start(
+        StableMediaFileRef file,
+        HWND notification_window,
+        UINT notification_message);
     void stop() noexcept;
     void set_active(bool active) noexcept;
     bool acknowledge_notification(UINT_PTR token) noexcept;
@@ -145,16 +155,16 @@ private:
         std::chrono::steady_clock::time_point now) noexcept;
     static bool launch_worker(
         std::shared_ptr<State> state,
-        std::wstring path) noexcept;
+        StableMediaFileRef file) noexcept;
     static bool schedule_worker(
         const std::shared_ptr<State>& state,
-        const std::wstring& path) noexcept;
+        StableMediaFileRef file) noexcept;
     static void cancel_queued_worker(
         const std::shared_ptr<State>& state) noexcept;
     static void worker_finished() noexcept;
     static void worker_main(
         std::shared_ptr<State> state,
-        std::wstring path) noexcept;
+        StableMediaFileRef file) noexcept;
     static bool wait_until_active(const std::shared_ptr<State>& state);
     static bool wait_until_frame_time(
         const std::shared_ptr<State>& state,

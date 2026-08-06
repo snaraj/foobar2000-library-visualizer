@@ -115,6 +115,15 @@ enum class DeferredEffect : std::uint32_t {
     repaint_rows = 1U << 4U,
     repaint_row_viewport = 1U << 5U,
     repaint_toolbar = 1U << 6U,
+    repaint_full_layout = 1U << 7U,
+    // Latest-only selected render-class-0 request; never the prefetch batch.
+    request_selected_artwork = 1U << 8U,
+    // Header plus virtual row viewport only. Column-drag previews never dirty
+    // the artwork stage or schedule secondary work.
+    repaint_table = 1U << 9U,
+    // Re-resolve one hover/highlight title owner at the next interaction commit.
+    // Rapid pointer and keyboard changes collapse to the latest owner.
+    refresh_marquee_owner = 1U << 10U,
 };
 
 constexpr DeferredEffect operator|(
@@ -145,6 +154,13 @@ constexpr DeferredEffect without_effect(
     return static_cast<DeferredEffect>(
         static_cast<std::uint32_t>(value) &
         ~static_cast<std::uint32_t>(removed));
+}
+
+constexpr DeferredEffect fixed_handoff_effects(
+    DeferredEffect value) noexcept {
+    return value &
+           (DeferredEffect::publish_selection |
+            DeferredEffect::request_selected_artwork);
 }
 
 struct DirtyRows {
@@ -234,16 +250,18 @@ private:
     bool timer_armed_ = false;
 };
 
-// The complete-album host handoff has its own fixed, non-restarting deadline.
-// note() updates the revision/latest target but asks the owner to arm a timer
-// only when no handoff is pending.
+// Complete-album host publication and the selected render-class-0 cover
+// request share one fixed, non-restarting deadline. note() updates the
+// revision/latest target but asks the owner to arm a timer only when no
+// handoff is pending. Full artwork-window/prefetch work remains settled.
 class HandoffEffectAccumulator {
 public:
     constexpr bool note(DeferredEffect effects) noexcept {
-        if (!has_effect(
-                effects, DeferredEffect::publish_selection)) {
+        effects = fixed_handoff_effects(effects);
+        if (effects == DeferredEffect::none) {
             return false;
         }
+        effects_ = effects_ | effects;
         ++revision_;
         const bool must_arm = !pending_;
         pending_ = true;
@@ -263,17 +281,18 @@ public:
             return {};
         }
         pending_ = false;
-        return {
-            DeferredEffect::publish_selection,
-            {},
-            revision_};
+        const EffectBatch result{effects_, {}, revision_};
+        effects_ = DeferredEffect::none;
+        return result;
     }
 
     constexpr void cancel() noexcept {
+        effects_ = DeferredEffect::none;
         pending_ = false;
     }
 
 private:
+    DeferredEffect effects_ = DeferredEffect::none;
     std::uint64_t revision_ = 0U;
     bool pending_ = false;
 };
@@ -286,7 +305,9 @@ class SettledEffectAccumulator {
 public:
     constexpr bool note(DeferredEffect effects) noexcept {
         effects = without_effect(
-            effects, DeferredEffect::publish_selection);
+            without_effect(
+                effects, DeferredEffect::publish_selection),
+            DeferredEffect::request_selected_artwork);
         if (effects == DeferredEffect::none) {
             return false;
         }

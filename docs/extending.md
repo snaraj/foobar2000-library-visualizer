@@ -16,18 +16,21 @@ Append `LibraryViewMode`; never reorder persisted values. Increment
 `library_view_mode_count`, add one comparator path, and test that the new order
 is a complete permutation. Avoid a per-query sort.
 
-## Add a render mode
+## Change an artwork presentation
 
-Append `RenderMode`; never reorder persisted values. Add a `ModePolicy` with
-explicit cover and prefetch caps, then implement geometry independently of the
-snapshot. Animation state must remain finite and cancellable after resize,
-device recreation, library rebuild, or selection change.
+The current product contract intentionally exposes only Single Cover and Mosaic
+Wall. Do not reuse retired serialized values or reintroduce a presentation as a
+hidden setting. If a future product requirement truly adds one, assign a new
+sparse wire value, define explicit cover/prefetch caps, keep geometry independent
+of the snapshot, and prove that rapid navigation/resize stays within the fixed
+GPU, decode, and CPU-fallback budgets.
 
 ## Add configuration
 
-Append fields to the binary payload, bump `current_version`, retain v1 reads,
-and add a named `IntRange` or enum normalizer. Normalize at the command,
-decode, and encode boundaries.
+Append fields to the binary payload and bump `current_version`. Preserve decode
+support and every existing byte offset for all supported versions, including
+retired codec-only slots. Add a named `IntRange` or enum normalizer, and
+normalize at the command, decode, and encode boundaries.
 
 ## Artwork rules
 
@@ -35,5 +38,11 @@ decode, and encode boundaries.
 - Cache a reduced working bitmap, never the original decoder surface.
 - Respect entry and byte budgets.
 - Cancel stale requests by snapshot generation.
-- Retain the previous coherent frame until its replacement is drawable.
+- Keep backdrop and palette authority strict. A changed authority uses the
+  clean fallback; only an exact same-authority pending or visibility-deferred
+  blur may retain its prior derivative.
+- The only foreground exception is one render-class-0 Single Cover owner from
+  the same library generation while the exact selected owner is pending.
+  Library change or Mosaic presentation must clear it, and it must not create a
+  second decode target, cache key, request class, or GPU-budget entry.
 - Contain or crop artwork deliberately; never stretch it.

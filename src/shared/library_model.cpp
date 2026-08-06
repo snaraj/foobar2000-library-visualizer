@@ -500,10 +500,17 @@ LibraryBuildResult LibrarySnapshot::build(
         if (is_cancelled()) {
             return result;
         }
+        if (input.size() > max_library_albums) {
+            // Album input is already the worker's deduplicated grouping
+            // boundary. A prefix would look authoritative while silently
+            // omitting real albums, so capacity overflow fails the complete
+            // replacement generation before allocating a candidate snapshot.
+            result.report.truncated = true;
+            result.report.failed = true;
+            return result;
+        }
         auto candidate = std::make_shared<LibrarySnapshot>();
-        const auto accepted_input =
-            std::min(input.size(), max_library_albums);
-        result.report.truncated = input.size() > accepted_input;
+        const auto accepted_input = input.size();
         candidate->albums_.reserve(accepted_input);
         std::unordered_set<std::uint64_t> identities;
         identities.reserve(accepted_input);

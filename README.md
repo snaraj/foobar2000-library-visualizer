@@ -1,6 +1,6 @@
 # Music Library Visualizer
 
-**Prerelease documentation for 0.2.27**
+**Prerelease documentation for 0.3.2**
 
 Music Library Visualizer is a native x64 **foobar2000 2.x Default UI**
 component for browsing a large media library as a virtualized album list with
@@ -30,32 +30,64 @@ Created and maintained by **Samuel Naranjo**
   `get_all_items()` cannot publish a partial album or artwork representative.
   After initialization, later mutations keep their independent responsive
   280 ms debounce.
+- When the first nonempty projection publishes, its normalized fallback focus
+  becomes the authoritative selected row before follow, backdrop, or artwork
+  scheduling. The initial table and artwork stage therefore render without a
+  keyboard or pointer repair input.
 - Hydrates the bounded handle list in complete 4,096-handle
-  `metadb_v2::queryMulti` windows. Cancellation is observed between SDK calls,
+  `metadb_v2::queryMulti_` windows. Cancellation is observed between SDK calls,
   callbacks may arrive in any order, and each window is consumed in original
   source order only after complete indexed coverage, so cold per-handle cache
   state cannot split one release into singleton albums.
 - Defers library enumeration, projection building, and artwork preparation
   while hidden; all hidden notifications collapse into one latest-state
   catch-up when the panel is shown.
-- Offers an opt-in selected-album artwork backdrop that reuses the already
-  accepted cover bytes, prepares one bounded 768-pixel blurred derivative off
-  paint, and retains the album-derived material as its coherent fallback.
+- Uses the selected album artwork as the default stage backdrop. The exact
+  accepted render-class-0 resident and its stable admission token remain
+  authoritative even when optional encoded cover bytes are unavailable.
+  **Artwork blur** directly reuses the clear resident at 0%, prepares one
+  bounded latest-only derivative for 1-99%, and uses the accepted palette mean
+  at 100%. **Tint** and **Glass strength** compose at draw time without changing
+  cover-request or cache budgets.
+- Lets the horizontal album/table divider be dragged directly. Cached artwork
+  scales during the preview and only the committed artwork-region percentage
+  schedules one artwork-request recalculation, so rapid pointer input remains
+  bounded.
+- Offers seven display-only Single Cover sizes from 40% through the existing
+  100% maximum, plus direct border-weight, cast-shadow, and border-tone
+  controls. These choices alter only bounded draw geometry and never create a
+  new decode size, render class, or cache identity.
+- Gives the full-width search surface a 36-DIP default and a directly draggable
+  top edge. Its full-width resize seam stays visually empty, and the field begins
+  below the seam's actual scaled hit strip at every DPI. Preview math is O(1)
+  and coalesces a browser-only repaint on the existing non-restarting 16 ms
+  frame boundary. Release persists the final
+  height and refreshes the bounded artwork working set once.
+- Lets adjacent visible table columns be resized from their header separators.
+  One packed preference profile survives responsive column hiding without
+  expanding row or paint work.
+- Scrolls one overflowing title after an 800 ms default dwell. A hovered album
+  or expanded-track title has precedence; otherwise the visible highlighted
+  album or focused track scrolls. One bounded owner shares the existing
+  animation timer, and a direct 1.1-second preset plus other delays are
+  available.
+- Requests the selected Single Cover on the fixed 64 ms handoff while leaving
+  palette and full prefetch work on the 240 ms quiet boundary. Until the exact
+  cover is resident, one same-library coherent cover remains visible instead
+  of a blank placeholder.
 - Keeps the SDK GDI+ runtime alive for the process so bounded raw media workers
   can never publish or retire a prepared frame after graphics shutdown.
 
 ## Artwork presentations
 
-The artwork context menu exposes five modes. The stage can draw fewer covers
-when space is constrained, but its work set never exceeds the policy limit.
+The panel context menu exposes two deliberate presentations. The stage may
+draw fewer Mosaic cells when space is constrained, but its draw and request
+sets never exceed the fixed policy bounds.
 
-| Menu label | Engine mode | Maximum visible covers | Prefetch radius | Transition |
-|---|---|---:|---:|---|
-| Spotlight | Single Cover | 1 | 1 | No |
-| CD Binder Flip | CD Binder Flip | 4 | 4 | Yes |
-| Cover Flow | Cover Flow | 7 | 7 | Yes |
-| Collector Shelf | Shelf | 24 | 16 | Yes |
-| Mosaic Wall | Mosaic Wall | 64 | 48 | No |
+| Presentation | Visible covers | Prefetch radius |
+|---|---:|---:|
+| Single Cover | 1 | 1 |
+| Mosaic Wall | Up to 32 in the current 8×4 grid; 64 hard policy cap | 24 default; 48 hard cap |
 
 ## Install
 
@@ -90,18 +122,23 @@ while inside an expanded album collapses it and advances to the next album,
 ready for another `Right` to open it.
 Click the left or right half of the artwork stage or use the mouse wheel over
 it to move between albums. Right-click anywhere in the panel for the full menu.
-**Add selected track/album to playback queue** is the first command, followed
-by the six grouping modes and foobar2000's native media-item actions for the
-focused track or album.
+**Add selected track/album to playback queue** is the first root command,
+followed by root **Play selected track/album**, then a separator and root
+**foobar2000 actions...**. The remaining settings stay grouped by intent for
+the focused track or selected album.
 The artwork stage contains covers only: it does not repeat title, artist, year,
-track-count, presentation-mode, or empty-state copy.
-The selected/focal cover is top-biased by a bounded 8-DIP inset instead of
-floating vertically in tall panels. Binder, shelf, flow, mosaic, and spotlight
-keep their distinct geometry and aspect-preserving artwork fit.
-When Spotlight becomes width-limited in a tall portrait panel, the component
-reclaims 85% of only the surplus trailing stage space for the album table.
-It preserves the renderer's 24-DIP vertical reserve and the configured
-cover-to-table padding, so the cover does not shrink or drift downward.
+track-count, presentation-mode, or empty-state copy. Drag the slim horizontal
+divider between the stage and album browser to resize both regions; the main
+cover scales immediately from the coherent cached bitmap, while decode/request
+work is committed once when the drag ends. **Single Cover** keeps the selected
+art near the top with a bounded inset. Its size menu offers six smaller display
+rectangles plus the previous 100% maximum; decode and cache targeting continue
+to use that maximum. **Mosaic Wall** keeps a stable cell window while selection
+remains inside it, then advances by the minimum whole rows needed. The selected
+cell draws last with a lifted halo and is hit-tested first, making the active
+album clear without expanding the working set. Both presentations share
+bounded border-weight, cast-shadow, and border-tone controls on the native
+Direct2D and coherent CPU paths.
 
 ### Keyboard and search
 
@@ -112,7 +149,7 @@ cover-to-table padding, so the cover does not shrink or drift downward.
 | `Backspace` | Removes one search character. Removing the final character requests full-projection restoration without debounce. |
 | `Delete` | Clears search while retaining search focus and requests full-projection restoration without debounce. |
 | `Esc` | Clears an active search and requests full-projection restoration; a second `Esc` leaves search focus. Outside search, clears search. |
-| `Ctrl+1` … `Ctrl+5` | Choose Spotlight, CD Binder Flip, Cover Flow, Collector Shelf, or Mosaic Wall. |
+| `Ctrl+1` / `Ctrl+2` | Choose Single Cover / Mosaic Wall. Other modified number keys are forwarded to foobar2000 shortcuts. |
 | `Up` / `Down` | Previous / next album when collapsed; previous / next inline track when expanded. Every key press updates selection immediately and the bounded virtual viewport reveals the authoritative row without waiting for derived artwork or palette work. |
 | `Right` | Expand the selected album, re-anchor its group, and focus its first track. When already expanded, collapse it and advance to the next album. |
 | `Left` | Collapse an expanded album and restore album-row focus; otherwise move to the previous album. |
@@ -139,7 +176,39 @@ The six view/sort projections are selected from the right-click menu. The
 shared core also supports exact artist and genre filters,
 inclusive year ranges, and an unknown-year option through `LibraryQuery`; those
 filters are available to integration work but are not separate on-panel
-controls in 0.2.6.
+controls in the current panel.
+
+The full-width search surface defaults to 36 DIP. Drag its top edge up or down
+to give the album rows more room or make the search target taller. Pointer
+motion performs only clamped O(1) layout arithmetic and requests a browser-only
+repaint through the existing non-restarting 16 ms frame boundary; it does not
+invalidate the artwork stage or start artwork, library, projection, background,
+cache-budget, or timer work. Release commits one normalized persisted height
+and refreshes the artwork working set once. There is no context-menu setting.
+
+The resize seam itself is invisible and spans the full panel width; the search
+field begins below its actual DPI-scaled hit strip. Navigation and reveal count
+only complete rows, while paint and hit testing may admit at most one clipped
+trailing row after a complete row fits. That fixed extra row consumes the
+fractional viewport remainder above the toolbar instead of leaving a black band.
+
+Drag a separator in the column header to resize its two adjacent visible
+columns. The preview uses fixed-size arithmetic, honors DPI-scaled minimums,
+and commits one compact persisted width profile; temporarily hidden responsive
+columns retain their preferences.
+
+Album and expanded-track titles remain clipped with an ellipsis when they fit
+or do not own the marquee. After the configured dwell - 800 ms by default - one
+overflowing title scrolls smoothly. The album or track title under the pointer
+has precedence, including when it fits; without that pointer target, the
+visible highlighted album or focused expanded track owns the marquee. Moving
+to another title, changing focus/selection, scrolling it out of view, or leaving
+the table resolves the one latest owner. **Appearance → Title scroll delay**
+includes a direct 1.1-second choice. Owner acquisition is coalesced outside
+paint and measures the title once with DirectWrite and once with GDI+, storing
+the larger extent so Unicode, emoji, and combining text keep one overflow
+decision across render backends. Animation uses the existing shared timer, and
+only the owning virtual row is invalidated.
 
 ### Follow modes
 
@@ -157,31 +226,40 @@ existing disc/track-sorted handle list, not only the artwork representative.
 Navigation publishes that bounded list on a fixed, non-restarting 64 ms
 handoff boundary, so continued input cannot indefinitely delay other
 selection-following panels. At most 256 valid unique handles are published in
-their existing album order. Palette extraction and artwork-request
-recalculation retain the separate trailing 240 ms quiet boundary and therefore
-run only for the final settled target. An unfocused Library Visualizer never
-steals the shared selection.
+their existing album order. The same fixed boundary requests only the newest
+selected render-class-0 cover; it does not start the broader prefetch set.
+Palette extraction and full artwork-prefetch recalculation retain the separate
+trailing 240 ms quiet boundary and therefore run only for the final settled
+target. While that exact cover is pending, Single Cover may present one
+same-library coherent owner. A library-authority change or switching to Mosaic
+clears it immediately. An unfocused Library Visualizer never steals the shared
+selection.
 
 ### Context-menu configuration
 
-The right-click menu puts the selected-item queue action first, then groups
-the remaining user-facing controls by intent:
+The right-click menu keeps the common selected-item commands flat at the root,
+then groups configuration and utility controls by intent:
 
 - **Add selected track/album to playback queue** is a direct root action whose
   label and captured handle set follow the focused inline track or selected
   album.
-- **Media** contains Play and **More foobar2000 actions...**. The potentially
-  expensive SDK action list is collected and built only after that last
-  command is chosen, while preserving the original track-versus-album target.
+- **Play selected track/album** is the next root action with the same captured
+  target.
+- After a separator, root **foobar2000 actions...** lazily collects and builds
+  the potentially expensive native SDK action list only when chosen, preserving
+  the original track-versus-album target. There is no **Media** flyout.
 - **Browse** contains Library order, explicit Ascending/Descending sort
   direction, Selection follows, wrap navigation, and Clear current search.
-- **Appearance** contains Artwork presentation, Columns, direct **Layout and
-  density** values, and Smooth cover transitions.
-- **Background → Source** contains the mutually exclusive album material,
-  album-artwork backdrop, and custom-media sources plus the choose/replace
-  action. **Background** directly contains the applicable artwork
-  blur/opacity values, Album tint, Dark overlay, animated-media playback, and
-  background reset.
+- **Appearance** contains the two Artwork presentation choices, Columns, and
+  direct **Layout and density** values, seven **Album cover size** choices,
+  **Artwork frame** controls, and **Title scroll delay**. Column
+  widths and the stage/table divider can also be dragged directly. Search-
+  surface height is adjusted only from the surface's top edge; it intentionally
+  has no menu setting.
+- **Background → Source** contains the mutually exclusive **Album artwork** and
+  **Custom image or video** sources plus the choose/replace action.
+  **Background** contains **Artwork blur**, **Glass strength**, **Tint**,
+  **Dark overlay**, **Play animated media**, and **Reset background**.
 - **Maintenance** contains Refresh library index and Reset panel settings to
   defaults. **Diagnostics** contains the default-off Console controls.
 
@@ -195,11 +273,11 @@ changes invalidate only the required stage/table/layout region. Library
 refresh is deferred until the menu has closed.
 
 All configuration remains persisted and normalized with the Default UI
-element. The ordinary menu intentionally exposes visual and interaction
-choices, not implementation tuning: thumbnail size, overscan, prefetch,
-cache budgets, transition duration, and search debounce retain bounded
-normalized defaults. This keeps routine settings understandable and prevents a
-casual menu change from defeating the component's large-library work bounds.
+element. The ordinary menu intentionally exposes understandable visual and
+interaction choices, not implementation tuning: thumbnail size, overscan,
+prefetch, cache budgets, and search debounce retain bounded normalized
+defaults. This prevents a casual menu change from defeating the component's
+large-library work bounds.
 
 The **Diagnostics** submenu has a default-off **Console diagnostics** toggle
 and a manual **Log current snapshot to Console** command. Output goes only to
@@ -220,30 +298,72 @@ separate fixed-memory, rate-limited `renderer-backend` event; taking a manual
 snapshot does not consume that event's allowance, and animation frames never
 produce per-frame Console output.
 
-The stage background defaults to the album-derived material. **Album artwork
-backdrop** is an explicit opt-in source. It reuses the authoritative encoded
-owner already accepted for the selected render-class-0 cover, so it neither
-starts a second host artwork request nor reads a live GDI+ cover during paint.
-A process-pinned latest-only worker prepares an aspect-correct derivative with
-a maximum 768-pixel edge. Exact library, selection, album, artwork-source, and
-blur identity rejects stale results; scrolling and resize alone do not restart
-it. Initial, missing, failed, stale, new-album, and new-source work uses the
-existing derived material. During blur adjustment only, the last coherent
-derivative remains visible while its exact same-album and same-encoded-owner
-replacement is pending or hidden/deferred; it can never cross a library,
-selection, album, or artwork-source authority change. Opacity is a draw-time
-scalar.
+The stage background defaults to **Album artwork**. Its authority is the stable
+admission token of the exact selected render-class-0 cache resident. Optional
+`sourceData()` is probed once per stable resident token; its address or
+availability is never authority, and no second host request is started. At 0%,
+CPU paint aspect-fills that exact resident. Direct2D requires the same admitted
+row/class-0 identity immediately after stage-artwork collection and before row
+collection, resource preparation, or `BeginDraw`. A miss rejects the GPU
+attempt before any partial presentation and selects one full-quality CPU render,
+so the frame is not double-rendered. No backdrop derivative or additional GPU
+identity is created. At 100%, the stage uses the uniform mean computed during
+the already accepted palette scan, so no spatial detail or derivative remains.
 
-Applying identical normalized settings is a true no-op. Opacity-only live
-replacement invalidates the stage composition only. Blur-only replacement
-reuses the already accepted encoded owner and does not request host artwork or
-custom media, change the art budget, rebuild the projection/library/layout, or
-alter a timer.
+After that exact backdrop preflight, frame preparation establishes the HWND
+target size and retained-content domain before choosing the effective dirty
+region. A new, recreated, or resized target expands a partial invalidation to
+the full client so every retained pixel is initialized; a stable same-size
+target keeps the original bounded partial work. Bitmap/text preparation and
+`BeginDraw` remain after the identity preflight. If the single forced-full GPU
+attempt fails, the full-quality CPU renderer paints the original partial region.
+The original `BeginPaint` HDC clip determines whether one full-client no-erase
+recovery paint is queued: only a simple clip covering the complete client counts
+as full, while complex or disjoint clips remain partial. A logically incomplete
+GPU scene is balanced through `EndDraw` and rejected with `end_frame(false)`,
+which discards the complete target domain instead of retaining partial pixels.
+When the paint plan excludes the stage, custom-media selection, GPU admission,
+and drawing are skipped entirely.
+
+Values from 1-99% prefer the resident's encoded bytes. When they are absent, or
+when encoded preparation fails, the main thread may copy the same accepted
+resident once as 32-bit PArgb, capped at a 2,048-pixel edge and admitted only
+after the existing navigation-settle or an explicit user boundary. Scaling and
+the established three-pass blur then run only on the process-pinned latest-only
+worker at a maximum 768-pixel working edge. The worker compacts a successful
+pixel owner to that bound for later reblur. An encoded failure may make only one
+pixel-path retry for the same authority; pixel failure does not loop. This path
+does not re-request host artwork, decode during paint, or create another artwork
+request, render class, cache entry, or GPU identity.
+
+Exact library, selection, album, stable-resident-token, source, and blur
+identity reject stale results; scrolling and resize alone do not restart
+unchanged ownership. Initial, missing, failed, stale, new-album, and new-source
+work uses a clean palette fallback with no decorative bars or geometric
+overlays. During a blur adjustment only, the previous derivative may remain
+visible while the exact same-authority replacement is pending or hidden and
+deferred. It is never retained across a library, selection, album, resident-
+token, or source-authority change.
+
+The prepared backdrop is drawn at full alpha, followed by bounded **Tint** and
+**Glass strength** composition. Identical normalized settings are a true no-op.
+Applicable changes invalidate at most the stage: Tint applies to either source,
+Glass strength and Artwork blur apply only to Album artwork, and Dark overlay
+applies only to Custom image or video. A scalar irrelevant to the active source
+causes no render work. An applicable blur-only change reuses the already
+accepted resident authority and does not request host artwork or custom media, change
+the art budget, rebuild the projection, library, or layout, or alter a timer.
 
 An optional local still, animation, or video may instead be selected as the
 backdrop. Media type is determined from bounded file signatures rather than
 the filename extension, so a GIF or WebP saved with a `.png` name is still
 routed by its real bytes.
+Only drive-qualified regular local files are accepted. UNC and device-namespace
+paths, plus any path containing a reparse component (including a local symlink
+or junction), are rejected before decode. Raster classification and decode use
+one retained byte image; video retains a read authority and locked path
+ancestors for the worker lifetime so the pathname cannot be replaced between
+validation and use.
 GIF/APNG support is self-contained; WebP decode uses the optional Windows WIC
 WebP codec and is unavailable when that operating-system codec is absent.
 TIFF and HEIF-family still-image brands are routed to WIC before generic
@@ -251,17 +371,17 @@ ISO-BMFF video. Unknown signatures receive only a bounded, off-window-thread
 WIC attempt and otherwise fail closed; they never trigger a synchronous Media
 Foundation capability probe.
 Decoded media and cover frames are cached before paint and uploaded once into
-a bounded Direct2D bitmap domain. All five artwork modes, transitions,
-toolbar/header, virtual rows, scrollbar, shapes, and text then draw as native
-Direct2D/DirectWrite commands; rapid input transforms/composites resident
-bitmaps instead of rerasterizing and uploading a full-size CPU scene layer.
-GIF/WIC/video changes reuse or replace only the bounded GPU bitmap identity
-they affect. Media Foundation
-keeps DXVA available and retains its CPU decoder fallback. Album-palette tint,
-the readability scrim, fixed-cost vignette, and every cover presentation keep
-their existing order. A reduced-motion setting freezes animated media on its
-first coherent frame. Missing, malformed, oversized, unsupported media, or an
-unavailable Direct2D target falls back to the coherent CPU renderer.
+a bounded Direct2D bitmap domain. Both artwork presentations, toolbar/header,
+virtual rows, scrollbar, shapes, and text draw as native
+Direct2D/DirectWrite commands; rapid input transforms resident bitmaps instead
+of rerasterizing and uploading a full-size CPU scene layer. GIF/WIC/video
+changes reuse or replace only the bounded GPU bitmap identity they affect.
+Media Foundation keeps DXVA available and retains its CPU decoder fallback.
+Album-palette tint and the readability scrim remain bounded. A reduced-motion
+setting freezes animated media on its first coherent frame. Missing, malformed,
+oversized, or unsupported custom media falls back to the clean stage instead of
+silently switching sources; an unavailable Direct2D target falls back to the
+coherent CPU renderer.
 Timer-driven GIF/WIC presentation is capped at 30 Hz with a 34 ms floor. The
 panel preserves the source timeline, skips complete animation cycles in O(1),
 walks at most one frame table after a stall, and uploads/invalidates only the
@@ -272,29 +392,44 @@ presentations per second. Video remains decoder-notification driven.
 |---|---:|---|
 | Row height | 30 DIP + bounded 10% breathing room | 20–80 DIP configured; 22–80 DIP rendered |
 | Thumbnail size | 42 DIP | 20–160 DIP |
-| Artwork region | 55% | 20–85% |
+| Single Cover display size | 100% | 40%, 50%, 60%, 70%, 80%, 90%, 100%; maximum decode target unchanged |
+| Artwork border weight | Defined | Off through Maximum; draw-time only |
+| Artwork cast shadow | Balanced | Off through Maximum; draw-time only |
+| Artwork border tone | Album accent | Album accent, adaptive contrast, bright neutral, dark neutral |
+| Title-scroll delay | 800 ms | 400, 600, 800, 1,100, 1,500, or 2,000 ms |
+| Artwork region | 55% | 20–85%; draggable divider |
 | Cover-to-table padding | 0 DIP | 0–96 DIP |
 | Row overscan | 4 rows | 0–64 |
 | Album prefetch | 24 | 0–256 |
 | Artwork-cache entries | 192 | 8–1,024 |
 | Artwork-cache size | 256 MiB | 16 MiB–1 GiB |
-| Animation duration | 360 ms | 80–2,000 ms |
 | Search debounce | 120 ms | 0–1,000 ms |
-| Stage tint | 24% | 0–100% |
-| Stage readability scrim | 34% | 0–100% |
-| Album-art backdrop blur | 40% | 0–100% |
-| Album-art backdrop opacity | 50% | 0–100% |
+| Search surface height | 36 DIP | Bounded direct top-edge drag; no menu setting |
+| Tint | 24% | 0–100%; either source |
+| Dark overlay | 34% | 0–100%; Custom image or video only |
+| Artwork blur | 40% | 0–100%; Album artwork only |
+| Glass strength | 25% | 0–100%; Album artwork only |
 
-The menu exposes row height, artwork region, cover-to-table padding, stage
-tint, dark overlay, and the album-art backdrop blur/opacity directly. The
-remaining numeric rows above are internal bounded defaults and are reset by
-**Maintenance → Reset panel settings to defaults**.
+The menu exposes row height, artwork region, cover-to-table padding, Single
+Cover size, artwork-frame controls, title-scroll delay, **Tint**, **Dark
+overlay**, **Artwork blur**, and **Glass strength** directly. Search-surface
+height is persisted but adjusted only by dragging its top edge. Column widths
+are persisted but adjusted only from their header separators. The remaining
+numeric rows above are internal bounded defaults. All persisted
+values return to bounded defaults through **Maintenance → Reset panel settings
+to defaults**.
 
 See [Architecture](docs/architecture.md), [Testing and release](docs/testing-and-release.md), and [Contributing](CONTRIBUTING.md).
 
 ## Scale and responsiveness
 
-The library snapshot admits at most 250,000 unique album records. A 10,000+
+The runtime accepts an exact maximum of 1,000,000 source handles, 250,000
+unique albums, and 256 unique tracks in any one album. The first item beyond
+any cap rejects the complete replacement generation: no coherent-looking
+prefix snapshot, track lookup, or selection can be published, and the panel
+keeps its previous coherent library. The fixed album-header warning remains
+visible until the latest requested generation is coherently published, so an
+empty or retained index is never mistaken for a successful refresh. A 10,000+
 album library remains responsive because building, querying, rendering, and
 artwork all have different bounded responsibilities:
 
@@ -309,13 +444,21 @@ flowchart LR
   D --> V["Virtual rows\nvisible rows + ≤64 overscan per side"]
   V --> A["Prioritized artwork queue\nvisible work before prefetch"]
   A --> C["LRU cache with entry + byte budgets"]
-  C --> R["Bounded artwork mode\n1–64 covers"]
+  C --> R["Bounded presentation\n1 or ≤32 current Mosaic cells\n64 hard cap"]
   M["Optional signature-routed media\nstill · GIF/APNG/WebP · MP4"] --> R
 ```
 
 No paint call enumerates the Media Library, sorts records, folds search text,
-or decodes artwork. The last coherent snapshot/frame remains available while a
-new asynchronous generation is being prepared.
+or decodes artwork. The last coherent immutable library/projection publication
+remains available while its replacement is prepared. Backdrop and palette work
+remain strict: neither may cross a library, selection, album, source, or encoded
+owner authority change, except that an exact same-authority blur replacement
+may temporarily retain its prior derivative while pending or visibility-
+deferred. Foreground Single Cover presentation has one narrower exception:
+while an exact selected cover is asynchronous, it may retain one render-class-0
+cover from the same immutable library generation. That reference adds no
+decode, request, or GPU-budget entry and is discarded on library change or
+Mosaic presentation.
 
 Hidden panels also retain that coherent snapshot without starting new large
 work. Library mutations supersede and cooperatively cancel an active scan,
@@ -323,24 +466,41 @@ search/view projection state remains latest-only, and artwork work is deferred;
 showing the panel resumes one current library/projection/artwork transaction.
 
 Typography uses Segoe UI with bounded family fallback for symbol-heavy
-metadata, single-line ellipsis, and fixed row-height ownership.
-Version 0.2.27 bounds runtime metadata hydration to complete 4,096-handle
-cancellation windows and replaces per-frame artwork vector scans with
-fixed-storage row/class and bitmap/revision indexes. The 512-entry GPU
-working-set cap and coherent CPU fallback remain unchanged. Version 0.2.26
-promotes the selected track/album queue action to the first root command
-without changing its native queue path.
-Version 0.2.25 groups the mutually exclusive choices under **Background →
-Source** and exposes the applicable artwork blur/opacity controls once,
-directly under Background, without changing rendering or work budgets.
-Version 0.2.24 adds the opt-in selected-album artwork backdrop, exact
-live-configuration effect classification, and bounded derivative-only
-preparation without changing virtualization or cover-request budgets. Version
-0.2.23 publishes the selected album's complete, already sorted
+metadata, fixed row-height ownership, and single-line ellipsis except for the
+sole overflowing album/expanded-track title owned by the marquee.
+
+Version 0.3.2 adds seven display-only Single Cover sizes, stronger bounded frame
+controls, persistent adjacent-column resizing, and one-row hover/highlight
+album/expanded-track title scrolling. It makes 0% blur reuse the exact resident,
+makes 100% use the accepted uniform palette mean, and prevents rapid-navigation
+blank covers by pairing a selected-only 64 ms request
+with one same-library retained foreground owner. Configuration v8 appends the
+size and frame values; v9 appends the compact column profile and marquee dwell.
+The fixed decode, GPU, virtualization, and asynchronous-work budgets remain in
+force.
+
+Version 0.3.1 gives the full-width search surface a 36-DIP default and direct
+top-edge sizing persisted through append-only configuration v7. Its O(1) drag
+preview coalesces browser-only repaint on the non-restarting 16 ms frame
+boundary, while release commits once and refreshes the artwork working set once;
+no menu setting or per-move heavy work is added.
+
+Version 0.3.0 reduces the artwork surface to **Single Cover** and **Mosaic
+Wall**, adds the direct draggable stage/table divider, makes selected-album art
+the default clean backdrop with Tint/Blur/Glass composition, and improves
+ambient/contact cover shadows plus selected-Mosaic lift. The same fixed artwork,
+GPU, virtualization, and asynchronous-work budgets remain in force. Version
+0.2.27 bounded runtime metadata hydration to complete 4,096-handle cancellation
+windows and replaced per-frame artwork vector scans with fixed-storage row/class
+and bitmap/revision indexes. The 512-entry GPU working-set cap and coherent CPU
+fallback remain unchanged. Version 0.2.26 promoted the selected track/album
+queue action to the first root command without changing its native queue path.
+Version 0.2.23 publishes the selected album's complete, already sorted
 `RuntimeAlbum::tracks` list on a fixed non-restarting 64 ms boundary. The
 handoff uses a fixed 256-entry plan, filters invalid or duplicate handle
-identities without reordering, and performs no library-wide work. Palette and
-artwork work alone retain the trailing 240 ms final-target boundary.
+identities without reordering, and performs no library-wide work. In 0.3.2 the
+same boundary also requests the latest selected cover; palette and the full
+prefetch set retain the trailing 240 ms final-target boundary.
 Version 0.2.21 makes context-menu opening independent of native action-provider
 enumeration, groups every user-facing setting by intent, replaces ambiguous
 sort/toggle labels with radio/check semantics, and routes each command only to
@@ -353,7 +513,7 @@ cold-start deadline. Snapshot admission and its timer callback both require the
 SDK library to be initialized; pre-initialization item batches cannot publish a
 partial album/artwork generation. Normal post-initialization library changes
 still coalesce for only 280 ms. The worker hydrates every bounded handle
-through complete 4,096-handle `metadb_v2::queryMulti` windows; arbitrary
+through complete 4,096-handle `metadb_v2::queryMulti_` windows; arbitrary
 callback order is normalized by source index inside each window, cancellation
 is observed between SDK calls, and incomplete coverage retains the last
 coherent album/track/artwork generation.
@@ -384,14 +544,10 @@ an animation tick no longer redraws or uploads unchanged panel chrome. Device
 loss drops the target and all target-domain resources together for coherent
 recreation.
 
-Version 0.2.15 treats rapid navigation as one latest-target transaction.
-Every input changes local selection immediately and schedules one bounded
-frame repaint. If another input arrives during an active transition, the
-transition snaps to the new target; a 240 ms quiet window prevents the
-reported ~150 ms cadence from restarting the 360 ms transition. Palette
-extraction, artwork-request recalculation, and shared-selection handoff run
-once after that quiet window, so twenty actions over three seconds do not
-launch twenty derived-work batches.
+Rapid navigation remains one latest-target transaction. Every input changes
+local selection immediately and schedules bounded dirty work; the fixed 64 ms
+selection/selected-cover handoff and trailing 240 ms palette/full-prefetch
+settle prevent a burst from launching unbounded derived work.
 Version 0.2.14 uses process-pinned, hard-capped raw worker lanes for hostile
 noncancelable raster and Media Foundation codecs. Video has two live slots,
 bounded pending work, open/sample/cancel deadlines, and same-MTA quarantine:
@@ -428,11 +584,12 @@ file-by-file I/O. Superseded query/map scans and every library sort have bounded
 cancellation checkpoints.
 
 Selected-palette changes invalidate every retained region that consumes them:
-the stage, toolbar, and bounded row viewport. Stage decode sizes now match the
-actual per-mode cover/card/cell geometry instead of the full stage, including
-cell-sized 4K Mosaic requests. The cache enforces the documented 16 MiB /
-8-entry floor, trims with one LRU plan, and advances cancellation before an
-empty projection returns. Thumbnail-disabled layouts do not request table art.
+the stage, toolbar, and bounded row viewport. Stage decode sizes match the
+actual Single Cover or Mosaic cell geometry instead of the full stage,
+including cell-sized 4K Mosaic requests. The cache enforces the documented
+16 MiB / 8-entry floor, trims with one LRU plan, and advances cancellation
+before an empty projection returns. Thumbnail-disabled layouts do not request
+table art.
 
 Version 0.2.10 propagates the Win32 paint dirty rectangle through region
 dispatch, virtual-row enumeration, retained-buffer updates, and the final
@@ -443,11 +600,11 @@ completions invalidate either the stage or the exact visible album row.
 The retained 4K backbuffer is reused instead of being recreated for each
 temporal frame.
 
-Held navigation animates the first isolated step, then retargets without
-restarting transitions while input remains inside the 240 ms quiet window.
-Row/stage presentation stays frame-bounded; complete selection publishes at
-most once per fixed 64 ms boundary, while palette and artwork settle once on
-the final authoritative target.
+Held navigation applies every local selection immediately while row/stage
+presentation stays frame-bounded. Complete selection publishes at most once per
+fixed 64 ms boundary, and that boundary requests only the latest selected
+cover. Palette and full prefetch settle once on the final authoritative target
+after 240 ms of quiet.
 Superseded library builds are cancelled at worker checkpoints, old immutable
 runtime/projection storage is retired on a CPU worker, and visible stage and
 viewport artwork is submitted before prefetch/overscan work. Cache admission
@@ -494,12 +651,14 @@ raised browser text sizes by roughly 6–8% and brightened bounded
 primary, secondary, and header tones without changing virtualization. The
 density policy adds up to 10% vertical breathing room while retaining the
 80-DIP maximum and virtual-row work bound.
-The artwork surround uses cached album-palette colors in a deterministic
-layered frame: offset depth, dark matte, palette glow, dark edge, selected
-accent, and directional highlight/depth. Geometry is bounded by DPI and the
-cover's short edge, and tiny thumbnails suppress detail. Direct2D reuses the
-retained brush; CPU fallback reuses one panel-lifetime path plus cached
-brushes/pens. It does not decode artwork or allocate frame resources in paint.
+The artwork surround uses cached album-palette colors in a deterministic,
+bounded frame: a broad ambient shadow, a tighter contact shadow, a minimal edge,
+and an accent halo for the selected cover. Mosaic additionally lifts its
+selected cell. Geometry is bounded by DPI and the cover's short edge, and tiny
+thumbnails suppress detail. Direct2D reuses retained resources; CPU fallback
+reuses panel-lifetime paths and cached brushes/pens. Paint never decodes
+artwork. Bounded GPU preparation occurs before `BeginDraw`; the open Direct2D
+frame creates and uploads no resources.
 
 ## Build from source
 
@@ -524,34 +683,74 @@ the same lock with repository-local ignored dependencies.
 .\scripts\test-layouts.ps1 -Configuration Release
 .\scripts\test-media-fixtures.ps1 -Configuration Release `
   -FixtureDirectory C:\path\to\media
-.\scripts\build-and-package.ps1 -Configuration Release -Clean
+.\scripts\build-and-package.ps1 -Configuration Release -Clean -SkipTests
 .\scripts\audit-package.ps1 -Configuration Release
 ```
+
+Because `test-layouts.ps1` explicitly owns the full test phase in this sequence,
+the clean packaging command uses `-SkipTests` rather than running it twice. The
+script remains standalone-capable when invoked without `-SkipTests`.
+
+For an authorized test installation, `install-for-testing.ps1` resolves and
+proves normalized profile, component, destination, and backup containment. It
+rejects every reparse point or junction in those directory chains, hashes the
+exact existing DLL, and returns without writing when the source hash matches.
+Otherwise it copies and hash-verifies that DLL in the contained backup, then
+copies the build and verifies the installed hash.
 
 The build writes `packages\foo_library_visualizer.fb2k-component` and
 `packages\SHA256SUMS.txt`. `audit-package.ps1` requires `tar.exe`, extracts the
 archive, confirms the packaged DLL is byte-identical to the current build,
 checks package layout, x64 architecture, the required
-`foobar2000_get_interface` export, the checksum manifest, and the allowed
-runtime-dependency set, including the in-box Windows `d2d1.dll` and
-`dwrite.dll`. The explicit
-fixture-directory command is optional;
-`test-layouts.ps1` always runs the bundled production still/GIF/APNG/MP4 gate
-and also exercises WebP when the Windows WIC WebP codec is installed, plus an
-executable hardware-target smoke/reuse test for bounded bitmap
-reuse and partial upload accounting. That executable also runs three named,
-counter-based regression profiles: a repeated maximum-realistic 4K
-media/Mosaic/native-text and 250,000-album profile, a lightweight static/idle
-profile, and a human-burst
-profile covering twenty actions over three seconds, held keys, fast wheel
-input, and rapid source/view generations. The runner rejects a missing or
-non-passing `perf_profile=` record. The 4K record reports p50/p95/p99/max
-preparation and presentation time, a 120 Hz missed-frame count, and
-post-warm-up uploads/allocations; time is telemetry while residency/work counts
-are deterministic acceptance gates. A profile can be replayed directly with
+`foobar2000_get_interface` export, the checksum manifest, the allowed runtime
+dependency set, and the absence of retired current-facing presentation/settings
+labels in quoted source strings and packaged ASCII/UTF-16 UI strings.
+Historical changelog entries are intentionally outside that UI-string audit.
+The in-box Windows `d2d1.dll` and
+`dwrite.dll` remain allowed system dependencies. The explicit fixture-directory
+command is optional; `test-layouts.ps1` always runs the bundled production
+still/GIF/APNG/MP4 gate and also exercises WebP when the Windows WIC WebP codec
+is installed.
+
+The real-HWND GPU executable passes **123 checks**: 95 always-on
+smoke/reuse/recovery checks, 21 checks across three named counter-based
+profiles, and seven DirectWrite marquee-metric checks covering Unicode, emoji,
+combining sequences, repeated-measurement reuse, and bounded result handling.
+Its full-capacity record proves the complete fixed 512-entry metadata
+ceiling. Lifecycle checks prove initial, resized, and device-recreated partial
+frames request complete redraws while a stable target preserves partial work.
+Its cold-artwork recovery record performs 12 logical 4K
+presentations with at most two GPU attempts each: 11 present through the GPU,
+one deliberately exhausted retry uses the affirmed full-quality CPU path, and
+none are blank or quality-downgraded. The following frame must recreate and
+present through the GPU.
+
+The three named profiles include a maximum-realistic 4K, 250,000-album
+synthetic resident stress scene linked to the production layout,
+virtualization, background, frame, and Mosaic policies. It uses one fixed-owner
+768-pixel backdrop derivative and routes global row/class Mosaic covers and
+visible table thumbnails through the fixed 512-entry frame index. The other two
+are a lightweight static/idle profile and a human-burst profile covering twenty
+actions over three seconds, held keys, fast wheel input, and rapid source/view
+generations. The runner rejects a missing or non-passing `perf_profile=`
+record. The 4K record reports p50/p95/p99/max preparation and presentation
+time, a 120 Hz missed-frame count, and post-warm-up uploads/allocations; time is
+telemetry while residency/work counts are deterministic acceptance gates. A
+profile can be replayed directly with
 `build\x64\Release\tests\gpu_render_bridge_tests.exe
 --performance-profile maximum-realistic` (or `lightweight-static` /
 `human-burst`); pass/fail does not depend on a wall-clock benchmark.
+The latest clean maximum-realistic record reported 13 complete-visible rows,
+14 painted rows, 142 overscan-bounded rendered rows, 25 resident thumbnails,
+and 42 GPU cache entries/bitmap creates. Preparation p95 was 0.012315 ms,
+presentation p95 was 1.32323 ms, with zero 120 Hz misses and zero post-warm-up
+uploads or bitmap/target/text allocations.
+
+A separate real-HWND aggregate executable passes **18 checks** across 2, 4,
+and 8 independent 4K owners at 250,000 virtual albums per owner. It gates exact
+resource ceilings, zero warmed upload work, linear timer work, and owner
+isolation. Per-owner and complete-sweep timing remains explicit diagnostic
+telemetry.
 
 Normal branch and pull-request builds retain the audited package as a
 short-lived Actions artifact. Pushing a tested `v0.x.y` tag whose value matches

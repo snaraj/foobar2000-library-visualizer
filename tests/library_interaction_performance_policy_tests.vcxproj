@@ -49,7 +49,9 @@
   <ItemGroup>
     <ClCompile Include="library_interaction_performance_policy_tests.cpp" />
     <ClInclude Include="..\src\shared\async_delivery_policy.h" />
+    <ClInclude Include="..\src\shared\artwork_frame_style.h" />
     <ClInclude Include="..\src\shared\library_interaction_performance_policy.h" />
+    <ClInclude Include="..\src\shared\library_stage_artwork_policy.h" />
     <ClInclude Include="..\src\shared\library_paint_policy.h" />
     <ClInclude Include="..\src\shared\raster_animation_pacing_policy.h" />
     <ClInclude Include="..\src\shared\render_mode_state.h" />

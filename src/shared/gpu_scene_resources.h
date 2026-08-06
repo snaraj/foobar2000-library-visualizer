@@ -48,6 +48,10 @@ public:
         float pixel_size,
         GpuTextAlignment alignment,
         bool semibold = false) noexcept;
+    int measure_text_width(
+        std::wstring_view text,
+        float pixel_size,
+        bool semibold = false) noexcept;
 
     void discard_device_resources() noexcept;
     void discard() noexcept;

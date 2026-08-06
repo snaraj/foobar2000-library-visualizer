@@ -1,5 +1,145 @@
 # Changelog
 
+## 0.3.2 - artwork clarity and direct table control
+
+- Added seven display-only Single Cover sizes: six smaller choices from 40% to
+  90% plus the existing 100% maximum. The configured size changes only draw and
+  hit-test geometry; artwork decoding, cache keys, render classes, and request
+  budgets continue to use the established maximum target.
+- Added bounded artwork-frame controls for border weight, cast-shadow depth,
+  and border tone. CPU and Direct2D paths resolve the same constant-cost frame
+  plan without effect surfaces or size-dependent paint work.
+- Made adjacent visible album-table columns directly resizable from their
+  header separators. One compact packed preference profile preserves hidden
+  responsive-column preferences and commits without library, projection,
+  background-media, artwork-generation, or timer work.
+- Added one overflow-only title marquee. A hovered album/track title takes
+  precedence; otherwise the visible highlighted album or focused expanded
+  track owns it. It waits 800 ms by default, includes a direct 1.1-second
+  preset, measures the conservative DirectWrite/GDI+ extent once per coalesced
+  owner change, and invalidates only that row.
+- Extended the append-only Default UI configuration: v8 appends Single Cover
+  size and frame values; v9 appends the packed column-width profile and title
+  title dwell. Versions 1-8 retain automatic legacy column geometry and the
+  800 ms marquee default.
+- Made Artwork blur endpoints exact. Zero percent returns before bitmap locking
+  or working-vector allocation, 1-99% retains the bounded three-pass box blur,
+  and 100% performs one bounded average-color diffusion that removes all
+  spatial detail.
+- Fixed Album artwork source activation when the SDK's optional `sourceData()`
+  is absent. Stable render-class-0 resident identity is authoritative; encoded
+  bytes are preferred and probed once per owner, while one settled bounded
+  pixel capture supplies the worker fallback. Blur 0 directly reuses the exact
+  resident bitmap and blur 100 uses its uniform mean.
+- Prevented rapid-navigation blank Single Cover frames. The fixed 64 ms handoff
+  now requests only the newest selected cover while palette and full prefetch
+  remain on the 240 ms settled boundary. One same-library foreground cover may
+  remain visible until the exact owner is resident; library changes and Mosaic
+  presentation clear it immediately without adding decode or GPU-budget work.
+- Flattened the selected-item context commands into root **Add selected...**,
+  root **Play selected...**, then a separated root **foobar2000 actions...**
+  launcher. Removed the **Media** flyout while retaining captured track/album
+  targeting, direct queue/play utility behavior, command effect
+  classification, and lazy native-action construction.
+- Added one bounded full-client same-paint GPU retry only after an exact
+  usable-to-unavailable device-domain transition. It adds no loop, timer,
+  invalidation, work-budget change, or quality reduction; the full-quality CPU
+  renderer remains the final path only when that retry also fails.
+- Established retained-target size and contents before effective dirty-region
+  selection. Initial, recreated, and resized targets now expand a partial
+  invalidation to a complete client redraw, while stable same-size targets keep
+  bounded partial work. Exact backdrop preflight still precedes bitmap/text
+  preparation and `BeginDraw`; a failed forced-full attempt renders the
+  original partial region through the full-quality CPU path and, when the
+  original `BeginPaint` clip is partial, queues one full-client no-erase paint.
+- Rejected every logically incomplete GPU scene through `end_frame(false)`.
+  Direct2D still receives its matched `EndDraw`, then the complete target domain
+  is discarded so partial scene content can never become the retained frame.
+- Based exhausted-retry recovery on the original `BeginPaint` HDC clip. Only a
+  simple full-client clip suppresses the queued no-erase recovery; complex or
+  disjoint update regions remain partial and request complete recovery.
+- Made non-stage paints perform zero custom-media selection, GPU admission, or
+  drawing, preserving bounded browser-only repaint work during interaction.
+- Made a newly committed nonempty projection hand normalized focus back to the
+  authoritative selected row before follow, backdrop, and artwork scheduling,
+  so cold start renders the first coherent album without repair input.
+- Kept the full-width toolbar resize seam visually empty at every DPI and let
+  paint/hit testing admit at most one clipped trailing row, removing the
+  fractional black remainder without changing complete-row navigation.
+- Preflighted the exact blur-0 backdrop identity immediately after bounded
+  stage-art collection and before row collection, resource preparation, or
+  `BeginDraw`. A rare identity/admission miss now enters the full-quality CPU
+  path without first presenting a palette-only GPU frame or double-rendering
+  the scene.
+- Added production-linked recovery evidence that forces two successful
+  same-paint retries and one exhausted retry. The exhausted case must render
+  one sampled nonblank AntiAlias/HighQualityBicubic CPU frame with zero quality
+  downgrades, then return to GPU presentation on the next frame.
+- Released the retained encoded backdrop owner immediately when library,
+  selection, album, or source authority is revoked. A failed shared
+  animation/marquee `SetTimer` arm now receives at most one posted wake with a
+  paint fallback; the recovery attempt cannot repost or loop, and the coherent
+  frame remains visible.
+- Hardened the standalone live-test installer: it refuses a running host,
+  proves the resolved x64 destination remains under a non-reparse profile
+  chain, rejects nested active x64 layouts, hash-verifies an exact existing-DLL
+  backup, no-ops an identical installed hash, and verifies the replacement
+  hash.
+- Revalidated **80,210,519 deterministic policy assertions**, all **123**
+  real-HWND GPU bridge/profile checks, all **18** 2/4/8-owner aggregate
+  scalability checks, and the still/GIF/APNG/WebP/MP4 production media probes.
+  The clean maximum-realistic profile reported 13 visible, 14 painted, and 142
+  rendered rows; 25 resident thumbnails; 42 GPU cache entries/bitmap creates;
+  0.012315 ms preparation and 1.32323 ms presentation p95; zero 120 Hz misses;
+  and zero warmed uploads or allocations.
+  The audited x64 package SHA-256 is
+  `202894F2D82815BCB6B5C2A32119565A10DC6611EDEF6938738EB0BBD772F7C2`.
+
+
+## 0.3.1 — direct search-surface sizing
+
+- Made the full-width search surface 36 DIP by default and gave its top edge a
+  direct up/down resize gesture. The normalized height is persisted as the sole
+  append-only configuration-v7 field; v1–v6 payloads retain the 36-DIP default.
+- Kept pointer-move preview O(1): clamped arithmetic updates cached preview state
+  and coalesces a browser-only repaint on the existing non-restarting 16 ms
+  frame boundary. Motion does not invalidate the artwork stage or start
+  artwork, library, projection, background-media, cache-budget, or timer work.
+- Release commits the final normalized height once and performs one artwork
+  working-set refresh for the changed browser viewport. Rapid back-and-forth
+  input therefore remains inside the existing virtualization and artwork caps.
+- Kept search sizing as direct manipulation only; no context-menu command,
+  numeric submenu, or second user-facing setting was added.
+
+## 0.3.0 — focused artwork stage and direct layout control
+
+- Reduced the current presentation surface to **Single Cover** and **Mosaic
+  Wall**. Historical serialized presentation values still decode through a
+  sparse compatibility map. Removed presentations and settings are no longer
+  represented in runtime or user-facing configuration, shown, or executed;
+  fixed codec-only bytes remain at their historical wire offsets.
+- Added a direct draggable divider between the artwork stage and album browser.
+  Its bounded preview scales the coherent cached bitmap, captures pointer input,
+  and commits one normalized artwork-region percentage on release. It schedules
+  one artwork-request recalculation, reuses an existing quantized bucket when
+  possible, and never rebuilds the library/projection, restarts background media,
+  changes cache budgets, or creates an input-driven timer storm.
+- Made accepted selected-album artwork the default clean backdrop, drawn at full
+  alpha with bounded **Tint**, **Artwork blur**, and **Glass strength** controls.
+  Removed the
+  decorative bars/bands and heavy border. Existing signature-routed static,
+  animated, and video custom media remains available; an invalid explicit
+  custom source now uses the clean fallback rather than changing source.
+- Replaced the heavy artwork frame with bounded ambient/contact shadows, a
+  minimal edge, a selected-cover halo, and selected-Mosaic lift. Mosaic keeps a
+  stable visible window, advances by minimum whole rows, draws selection last,
+  and hit-tests it
+  first without adding a render class, decode path, or artwork-budget entry.
+- Appended normalized Glass to configuration v6 while consuming and discarding
+  historical wire slots that no longer represent user-facing settings. Added
+  quoted-source and packaged ASCII/UTF-16 vocabulary audits so retired UI labels
+  cannot return outside the preserved historical changelog.
+
 ## 0.2.27 — cancellable hydration and indexed GPU artwork
 
 - Split the bounded Media Library snapshot into complete 4,096-handle

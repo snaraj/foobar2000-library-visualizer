@@ -76,6 +76,22 @@ bool normalize_update_rect(
 
 } // namespace
 
+GpuRenderBridge::GpuRenderBridge() noexcept {
+    // Reserve the complete fixed metadata domain before the first WM_PAINT.
+    // Allocation failure is harmless: vector growth retains the existing
+    // coherent fallback behavior, while normal panels stay allocation-free
+    // as resident/prepared metadata reaches the 512-entry policy ceiling.
+    try {
+        bitmap_cache_.reserve(kMaxCachedBitmaps);
+    } catch (...) {
+    }
+    try {
+        prepared_bitmaps_.reserve(
+            GpuFrameWorkingSet::max_bitmap_count);
+    } catch (...) {
+    }
+}
+
 bool GpuFrameWorkingSet::try_include(
     UINT width,
     UINT height) noexcept {
@@ -335,6 +351,17 @@ bool GpuRenderBridge::prepare_frame_resources(
     return true;
 }
 
+bool GpuRenderBridge::prepared_frame_requires_full_redraw(
+    const D2D1_RECT_F* dirty_pixels) const noexcept {
+    return frame_preparation_ready_ && target_ &&
+           target_created_for_frame_ && dirty_pixels &&
+           valid_rect(*dirty_pixels) &&
+           !rect_covers_target(
+               *dirty_pixels,
+               prepared_pixel_width_,
+               prepared_pixel_height_);
+}
+
 bool GpuRenderBridge::prepare_bitmap(
     const Gdiplus::Bitmap* source,
     std::uint64_t content_revision,
@@ -344,6 +371,9 @@ bool GpuRenderBridge::prepare_bitmap(
         return false;
     }
     for (const auto& prepared : prepared_bitmaps_) {
+#if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+        ++lookup_statistics_.prepared_admission_probes;
+#endif
         if (prepared.identity != source) {
             continue;
         }
@@ -417,7 +447,8 @@ bool GpuRenderBridge::begin_frame(
     return true;
 }
 
-bool GpuRenderBridge::end_frame() noexcept {
+bool GpuRenderBridge::end_frame(
+    bool logical_frame_complete) noexcept {
     if (!frame_open_ || !target_) {
         return false;
     }
@@ -433,7 +464,7 @@ bool GpuRenderBridge::end_frame() noexcept {
     prepared_bitmaps_.clear();
     frame_working_set_.reset();
     target_created_for_frame_ = false;
-    if (FAILED(result)) {
+    if (!logical_frame_complete || FAILED(result)) {
         discard_device_resources();
         return false;
     }
@@ -601,6 +632,9 @@ ID2D1Bitmap* GpuRenderBridge::bitmap_for(
 
     for (auto iterator = bitmap_cache_.begin();
          iterator != bitmap_cache_.end();) {
+#if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+        ++lookup_statistics_.resident_admission_probes;
+#endif
         if (iterator->identity != source) {
             ++iterator;
             continue;
@@ -726,25 +760,30 @@ ID2D1Bitmap* GpuRenderBridge::bitmap_for(
 ID2D1Bitmap* GpuRenderBridge::prepared_bitmap_for(
     const Gdiplus::Bitmap* source,
     std::uint64_t content_revision) noexcept {
-    const auto prepared = std::find_if(
-        prepared_bitmaps_.begin(),
-        prepared_bitmaps_.end(),
-        [source, content_revision](
-            const PreparedBitmap& value) {
-            return value.identity == source &&
-                   value.content_revision == content_revision;
-        });
+    auto prepared = prepared_bitmaps_.begin();
+    for (; prepared != prepared_bitmaps_.end(); ++prepared) {
+#if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+        ++lookup_statistics_.prepared_resolve_probes;
+#endif
+        if (prepared->identity == source &&
+            prepared->content_revision == content_revision) {
+            break;
+        }
+    }
     if (prepared == prepared_bitmaps_.end()) {
         return nullptr;
     }
-    const auto cached = std::find_if(
-        bitmap_cache_.begin(),
-        bitmap_cache_.end(),
-        [source, content_revision](const CachedBitmap& value) {
-            return value.identity == source &&
-                   value.content_revision == content_revision &&
-                   value.bitmap;
-        });
+    auto cached = bitmap_cache_.begin();
+    for (; cached != bitmap_cache_.end(); ++cached) {
+#if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+        ++lookup_statistics_.resident_resolve_probes;
+#endif
+        if (cached->identity == source &&
+            cached->content_revision == content_revision &&
+            cached->bitmap) {
+            break;
+        }
+    }
     return cached == bitmap_cache_.end()
                ? nullptr
                : cached->bitmap.Get();

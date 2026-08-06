@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "library_types.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -16,6 +18,47 @@ namespace samuel::library_visualizer::runtime_policy {
 // covers the full bounded input and publishes only after every window is
 // complete.
 inline constexpr std::size_t metadata_query_batch_size = 4096U;
+inline constexpr std::size_t max_runtime_source_handles = 1'000'000U;
+inline constexpr std::size_t max_runtime_unique_albums =
+    max_library_albums;
+inline constexpr std::size_t max_runtime_album_tracks = 256U;
+
+constexpr bool source_handle_count_within_limit(
+    std::size_t count) noexcept {
+    return count <= max_runtime_source_handles;
+}
+
+// Counts are supplied before inserting the next unique item. Exact-cap
+// generations remain valid; the first item beyond a cap rejects the entire
+// replacement generation rather than publishing a coherent-looking prefix.
+constexpr bool can_add_unique_album(
+    std::size_t current_count) noexcept {
+    return current_count < max_runtime_unique_albums;
+}
+
+constexpr bool can_add_album_track(
+    std::size_t current_count) noexcept {
+    return current_count < max_runtime_album_tracks;
+}
+
+// A rejected replacement is visible state, even though the previous coherent
+// library remains usable. Only publication of the latest requested generation
+// clears that state; view/search projections over the retained generation do
+// not hide it.
+constexpr bool refresh_unavailable_after_build(
+    bool currently_unavailable,
+    bool replacement_failed) noexcept {
+    return currently_unavailable || replacement_failed;
+}
+
+constexpr bool refresh_unavailable_after_publish(
+    bool currently_unavailable,
+    std::uint64_t published_generation,
+    std::uint64_t requested_generation) noexcept {
+    return currently_unavailable &&
+           (published_generation == 0U ||
+            published_generation != requested_generation);
+}
 
 struct MetadataQueryBatch final {
     std::size_t begin = 0U;

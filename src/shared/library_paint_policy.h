@@ -39,6 +39,33 @@ constexpr Rect intersection(
     return result.valid() ? result : Rect{};
 }
 
+constexpr Rect effective_dirty(
+    const Rect& requested,
+    const Rect& client,
+    bool complete_frame_required) noexcept {
+    if (!client.valid()) {
+        return {};
+    }
+    return complete_frame_required
+               ? client
+               : intersection(requested, client);
+}
+
+constexpr bool covers(
+    const Rect& outer,
+    const Rect& inner) noexcept {
+    return outer.valid() && inner.valid() &&
+           outer.left <= inner.left && outer.top <= inner.top &&
+           outer.right >= inner.right &&
+           outer.bottom >= inner.bottom;
+}
+
+constexpr bool domain_retry_requires_full_recovery(
+    const Rect& original_dirty,
+    const Rect& client) noexcept {
+    return client.valid() && !covers(original_dirty, client);
+}
+
 inline std::uint64_t pixel_area(const Rect& value) noexcept {
     if (!value.valid()) {
         return 0U;

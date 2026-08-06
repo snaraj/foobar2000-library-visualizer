@@ -7,7 +7,7 @@
 
 DECLARE_COMPONENT_VERSION(
     "Library Visualizer",
-    "0.2.27",
+    "0.3.2",
     "A scalable, artwork-led Media Library browser for foobar2000.\n\n"
     "Created by Samuel Naranjo <snaranjohoyos@gmail.com>.\n"
     "Built with the foobar2000 SDK.");

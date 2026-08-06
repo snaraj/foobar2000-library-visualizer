@@ -7,9 +7,13 @@
 #include "../shared/library_menu_policy.h"
 #include "../shared/library_configuration_effect_policy.h"
 #include "../shared/library_interaction_performance_policy.h"
+#include "../shared/library_table_interaction_policy.h"
+#include "../shared/library_stage_artwork_policy.h"
 #include "../shared/artwork_frame_style.h"
 #include "../shared/library_artwork_size_policy.h"
+#include "../shared/library_mosaic_policy.h"
 #include "../shared/library_projection_model.h"
+#include "../shared/library_runtime_policy.h"
 #include "../shared/raster_animation_pacing_policy.h"
 #include "../shared/library_ui_text.h"
 #include "../shared/library_visual_style.h"
@@ -42,11 +46,17 @@ namespace visual_style = samuel::library_visualizer::visual_style;
 namespace menu_policy = samuel::library_visualizer::menu_policy;
 namespace interaction =
     samuel::library_visualizer::interaction_performance_policy;
+namespace table_interaction =
+    samuel::library_visualizer::table_interaction_policy;
+namespace stage_artwork =
+    samuel::library_visualizer::stage_artwork_policy;
 namespace frame_style =
     samuel::library_visualizer::artwork_frame_style;
 namespace paint_policy = samuel::library_visualizer::paint_policy;
 namespace artwork_size =
     samuel::library_visualizer::artwork_size_policy;
+namespace mosaic_policy =
+    samuel::library_visualizer::mosaic_policy;
 namespace background_policy =
     samuel::library_visualizer::background_policy;
 namespace album_backdrop =
@@ -58,7 +68,10 @@ namespace raster_pacing =
 namespace diagnostics = samuel::fb2kui::diagnostics;
 using samuel::fb2kui::ArtworkCacheRuntime;
 using samuel::fb2kui::AlbumArtBackdropRuntime;
+using samuel::fb2kui::AlbumArtBackdropPixelOwner;
+using samuel::fb2kui::AlbumArtBackdropSourceKind;
 using samuel::fb2kui::PreparedAlbumArtBackdrop;
+using samuel::fb2kui::capture_album_art_backdrop_pixels;
 using samuel::fb2kui::GpuRenderBackend;
 using samuel::fb2kui::GpuRenderBridge;
 using samuel::fb2kui::GpuFrameWorkingSet;
@@ -82,6 +95,7 @@ constexpr UINT_PTR k_library_startup_debounce_timer = 0x4C5608U;
 constexpr UINT_PTR k_selection_handoff_timer = 0x4C5609U;
 constexpr UINT k_background_frame_message = WM_APP + 0x51AU;
 constexpr UINT k_async_delivery_message = WM_APP + 0x51BU;
+constexpr UINT k_animation_timer_retry_message = WM_APP + 0x51CU;
 constexpr UINT k_library_debounce_ms = 280U;
 constexpr UINT k_library_startup_debounce_ms = 1100U;
 constexpr UINT k_artwork_refresh_ms = 16U;
@@ -194,7 +208,9 @@ struct StagePalette {
     Gdiplus::Color primary{255, 36, 42, 52};
     Gdiplus::Color secondary{255, 13, 16, 22};
     Gdiplus::Color accent{255, 199, 210, 224};
+    Gdiplus::Color mean{255, 24, 29, 37};
     bool valid = false;
+    bool mean_valid = false;
 };
 
 BYTE byte_lerp(BYTE left, BYTE right, float amount) noexcept {
@@ -253,6 +269,42 @@ double luminance(Gdiplus::Color color) noexcept {
            channel(color.GetB()) * 0.0722;
 }
 
+BYTE scaled_alpha(
+    std::uint8_t value,
+    float opacity) noexcept {
+    return static_cast<BYTE>(std::clamp(
+        static_cast<int>(std::lround(
+            static_cast<float>(value) *
+            std::clamp(opacity, 0.0F, 1.0F))),
+        0,
+        255));
+}
+
+Gdiplus::Color artwork_frame_tone(
+    frame_style::BorderTone tone,
+    bool selected,
+    Gdiplus::Color primary,
+    Gdiplus::Color accent) noexcept {
+    switch (frame_style::normalize_border_tone(
+        static_cast<std::int32_t>(tone))) {
+    case frame_style::BorderTone::adaptive_contrast:
+        return luminance(primary) < 0.42
+                   ? Gdiplus::Color(255, 248, 250, 253)
+                   : Gdiplus::Color(255, 9, 11, 15);
+    case frame_style::BorderTone::bright_neutral:
+        return Gdiplus::Color(255, 248, 250, 253);
+    case frame_style::BorderTone::dark_neutral:
+        return Gdiplus::Color(255, 9, 11, 15);
+    case frame_style::BorderTone::album_accent:
+    default:
+        // Preserve the existing frame exactly at the default: the selected
+        // cover uses the album accent and other Mosaic cells use a light edge.
+        return selected
+                   ? accent
+                   : Gdiplus::Color(255, 245, 248, 252);
+    }
+}
+
 StagePalette palette_from_image(Gdiplus::Image* source) noexcept {
     StagePalette output;
     if (!source || source->GetWidth() == 0 || source->GetHeight() == 0) {
@@ -302,6 +354,10 @@ StagePalette palette_from_image(Gdiplus::Image* source) noexcept {
             }
             return output;
         }
+        std::uint64_t alpha_weight = 0U;
+        std::uint64_t mean_red = 0U;
+        std::uint64_t mean_green = 0U;
+        std::uint64_t mean_blue = 0U;
         for (UINT y = 0; y < sample_size; ++y) {
             const auto* row =
                 static_cast<const BYTE*>(pixels.Scan0) +
@@ -312,6 +368,15 @@ StagePalette palette_from_image(Gdiplus::Image* source) noexcept {
                 const BYTE green = pixel[1];
                 const BYTE red = pixel[2];
                 const BYTE alpha = pixel[3];
+                if (alpha > 0U) {
+                    alpha_weight += alpha;
+                    mean_red +=
+                        static_cast<std::uint64_t>(red) * alpha;
+                    mean_green +=
+                        static_cast<std::uint64_t>(green) * alpha;
+                    mean_blue +=
+                        static_cast<std::uint64_t>(blue) * alpha;
+                }
                 if (alpha < 80) {
                     continue;
                 }
@@ -338,6 +403,14 @@ StagePalette palette_from_image(Gdiplus::Image* source) noexcept {
             }
         }
         sample.UnlockBits(&pixels);
+        if (alpha_weight > 0U) {
+            output.mean = Gdiplus::Color(
+                255,
+                static_cast<BYTE>(mean_red / alpha_weight),
+                static_cast<BYTE>(mean_green / alpha_weight),
+                static_cast<BYTE>(mean_blue / alpha_weight));
+            output.mean_valid = true;
+        }
 
         const auto color_of = [](const Bucket& bucket) noexcept {
             const auto divisor = std::max<std::uint32_t>(1, bucket.count);
@@ -655,23 +728,17 @@ void stroke_round(
     graphics.DrawPath(&pen, &path);
 }
 
-// Cover frames reuse one path, two brushes, and four pens for the panel
-// lifetime. Updating native colors/widths is allocation-free; the hardware
-// path uses GpuSceneResources' retained target-domain brush in the same way.
+// Cover frames reuse one path, one brush, and two pens for the panel lifetime.
+// Updating native colors and widths is allocation-free; the hardware path
+// uses GpuSceneResources' retained target-domain brush in the same way.
 struct CpuArtworkFrameResources final {
     Gdiplus::GraphicsPath path;
     Gdiplus::SolidBrush fill{
         Gdiplus::Color(255, 7, 9, 13)};
-    Gdiplus::Pen shadow{
-        Gdiplus::Color(98, 0, 0, 0), 1.0F};
-    Gdiplus::Pen glow{
-        Gdiplus::Color(48, 199, 210, 224), 1.0F};
     Gdiplus::Pen edge{
         Gdiplus::Color(230, 5, 7, 11), 1.0F};
-    Gdiplus::Pen highlight{
+    Gdiplus::Pen halo{
         Gdiplus::Color(170, 230, 234, 242), 1.0F};
-    Gdiplus::Pen depth{
-        Gdiplus::Color(236, 4, 6, 10), 1.0F};
 
     void rebuild_path(
         const Gdiplus::RectF& bounds,
@@ -688,6 +755,14 @@ struct CpuArtworkFrameResources final {
         fill.SetColor(color);
         rebuild_path(bounds, radius);
         graphics.FillPath(&fill, &path);
+    }
+
+    void fill_rectangle_cached(
+        Gdiplus::Graphics& graphics,
+        const Gdiplus::RectF& bounds,
+        Gdiplus::Color color) {
+        fill.SetColor(color);
+        graphics.FillRectangle(&fill, bounds);
     }
 
     void stroke_round_cached(
@@ -809,6 +884,7 @@ struct Layout {
     layout_policy::Layout policy;
     Gdiplus::RectF client;
     Gdiplus::RectF stage;
+    Gdiplus::RectF browser;
     Gdiplus::RectF toolbar;
     Gdiplus::RectF column_header;
     Gdiplus::RectF rows;
@@ -1412,6 +1488,9 @@ public:
         MESSAGE_HANDLER(
             k_async_delivery_message,
             on_async_delivery)
+        MESSAGE_HANDLER(
+            k_animation_timer_retry_message,
+            on_animation_timer_retry)
         MESSAGE_HANDLER(WM_GETDLGCODE, on_get_dialog_code)
         MSG_WM_KEYDOWN(on_key_down)
         MESSAGE_HANDLER(WM_SYSKEYDOWN, on_system_key_down)
@@ -1419,8 +1498,13 @@ public:
         MSG_WM_TIMER(on_timer)
         MSG_WM_SHOWWINDOW(on_show_window)
         MSG_WM_MOUSEWHEEL(on_mouse_wheel)
+        MSG_WM_MOUSEMOVE(on_mouse_move)
+        MSG_WM_MOUSELEAVE(on_mouse_leave)
         MSG_WM_LBUTTONDOWN(on_left_button_down)
+        MSG_WM_LBUTTONUP(on_left_button_up)
         MSG_WM_LBUTTONDBLCLK(on_left_button_double_click)
+        MSG_WM_CAPTURECHANGED(on_capture_changed)
+        MSG_WM_SETCURSOR(on_set_cursor)
         MSG_WM_CONTEXTMENU(on_context_menu)
         MSG_WM_SETFOCUS(on_set_focus)
         MSG_WM_KILLFOCUS(on_kill_focus)
@@ -1442,7 +1526,7 @@ public:
 
     static const char* g_get_description() {
         return "An artwork-led, virtualized, searchable Media Library "
-               "browser with five cover presentation modes.";
+               "browser with Single Cover and Mosaic Wall presentations.";
     }
 
     static ui_element_config::ptr
@@ -1495,50 +1579,107 @@ public:
                 }
             }
             next.normalize();
-            const auto effect =
+            const auto work =
                 lv::configuration_effect_policy::classify(
                     configuration_, next);
-            if (effect ==
-                lv::configuration_effect_policy::Effect::none) {
+            if (lv::configuration_effect_policy::empty(work)) {
                 return;
             }
+            const bool album_source_revoked =
+                configuration_.background_source ==
+                    background_policy::SourceMode::album_art_backdrop &&
+                next.background_source !=
+                    background_policy::SourceMode::album_art_backdrop;
+            cancel_splitter_drag_for_external_state();
             configuration_ = std::move(next);
-            if (effect ==
-                lv::configuration_effect_policy::Effect::
-                    composition_only) {
-                // The prepared artwork key deliberately excludes opacity.
-                // Match the context-menu path: repaint only the stage without
-                // touching host artwork, decode/blur, caches, projections,
-                // retained model/chrome, or animation scheduling.
-                apply_menu_effects(menu_policy::stage_only);
-                return;
+            column_drag_preview_profile_ =
+                configuration_.table_column_width_profile;
+            column_drag_start_profile_ =
+                configuration_.table_column_width_profile;
+            if (work.reset_marquee) {
+                reset_marquee();
+                schedule_interaction_commit(
+                    interaction::DeferredEffect::
+                        refresh_marquee_owner);
             }
-            if (effect ==
-                lv::configuration_effect_policy::Effect::
-                    album_art_prepare_only) {
-                // Replace only the derivative. Reuse the selected stage's
-                // accepted render-class-0 encoded owner; false forbids a
-                // backdrop-specific host-art request on a cache miss.
+            if (configuration_.render_mode !=
+                lv::RenderMode::single_cover) {
+                clear_coherent_single_cover();
+            }
+            if (album_source_revoked) {
+                revoke_album_art_backdrop_source_authority();
+            }
+            if (work.reset_diagnostics) {
+                console_diagnostics_policy_.reset();
+            }
+            if (work.sync_render_mode) {
+                render_state_.mode = configuration_.render_mode;
+                render_state_ = mode_state::normalize(
+                    render_state_, projection_count());
+                mosaic_window_first_ = lv::no_album;
+                synchronize_mosaic_window(current_layout());
+                if (configuration_.render_mode ==
+                    lv::RenderMode::single_cover) {
+                    (void)adopt_selected_cover_if_resident(
+                        current_layout());
+                }
+            }
+            if (work.refresh_follow_target) {
+                apply_external_follow_target();
+            }
+            if (work.reload_background_media) {
+                load_configured_background(false);
+            }
+            if (work.update_artwork_budget) {
+                apply_artwork_budget();
+            }
+            if (work.rebuild_projection) {
+                request_current_projection_rebuild(true);
+            }
+            if (work.prepare_album_art) {
+                // Reuse only the accepted selected render-class-0 owner.
+                // A blur-only change never starts another host-art request.
                 album_art_backdrop_runtime_.cancel();
                 album_art_backdrop_request_identity_ = {};
-                album_art_backdrop_refresh_deferred_ = true;
-                const auto layout = current_layout();
-                queue_selected_album_art_backdrop(layout, false);
-                safe_invalidate_rect(layout.stage);
-                return;
+                album_art_backdrop_refresh_deferred_ = false;
+                queue_selected_album_art_backdrop(
+                    current_layout(),
+                    work.request_album_art_owner,
+                    true);
             }
-            console_diagnostics_policy_.reset();
-            load_configured_background(false);
-            render_state_.mode = configuration_.render_mode;
-            render_state_ =
-                mode_state::normalize(render_state_, projection_count());
-            apply_artwork_budget();
-            request_current_projection_rebuild(true);
-            update_animation_timer();
-            safe_invalidate();
+            if (work.reveal_selection) {
+                reveal_selected(current_layout());
+            }
+            if (work.advance_artwork_generation) {
+                view_generation_ =
+                    cache_policy::next_generation(view_generation_);
+            }
+            if (work.schedule_artwork) {
+                schedule_artwork_request_update();
+            }
+            if (work.update_timer) {
+                update_animation_timer();
+            }
+            if (work.invalidate_full) {
+                splitter_artwork_fallback_active_ = false;
+                synchronize_mosaic_window(current_layout());
+                safe_invalidate();
+            } else {
+                const auto layout = current_layout();
+                if (work.invalidate_stage) {
+                    safe_invalidate_rect(layout.stage);
+                }
+                if (work.invalidate_browser) {
+                    safe_invalidate_rect(layout.browser);
+                } else if (work.invalidate_table) {
+                    safe_invalidate_rect(layout.column_header);
+                    safe_invalidate_rect(layout.rows);
+                }
+            }
         } catch (...) {
             configuration_ = {};
             configuration_.normalize();
+            clear_coherent_single_cover();
             console_diagnostics_policy_.reset();
             invalidate_background_requests();
             clear_background_media_async();
@@ -1576,6 +1717,10 @@ public:
             what == ui_element_notify_font_changed) {
             if (what == ui_element_notify_font_changed) {
                 font_cache_.clear();
+                reset_marquee();
+                schedule_interaction_commit(
+                    interaction::DeferredEffect::
+                        refresh_marquee_owner);
             }
             safe_invalidate();
         }
@@ -1654,6 +1799,29 @@ private:
         // Keep the bridge object itself alive across a possible HWND
         // recreation: ArtworkCacheRuntime's worker-safe failure callback owns
         // only a weak reference to this process-unique bridge.
+        if (splitter_dragging_) {
+            configuration_.artwork_region_percent =
+                splitter_preview_percent_;
+            splitter_dragging_ = false;
+        }
+        if (toolbar_splitter_dragging_) {
+            configuration_.search_toolbar_height_dip =
+                toolbar_splitter_preview_height_dip_;
+            toolbar_splitter_dragging_ = false;
+        }
+        column_dragging_ = false;
+        column_drag_preview_profile_ =
+            configuration_.table_column_width_profile;
+        column_drag_start_profile_ =
+            configuration_.table_column_width_profile;
+        column_separator_hover_ = {};
+        reset_marquee(false, false);
+        marquee_pointer_inside_ = false;
+        if (GetCapture() == m_hWnd) {
+            ReleaseCapture();
+        }
+        splitter_hovered_ = false;
+        splitter_tracking_leave_ = false;
         revoke_async_bridge_window();
         rebuild_after_job_ = false;
         library_rebuild_deferred_ = false;
@@ -1681,11 +1849,8 @@ private:
         projection_cancel_.reset();
         stop_all_timers();
         selection_holder_.release();
-        album_art_backdrop_runtime_.cancel();
-        album_art_backdrop_request_identity_ = {};
-        album_art_backdrop_source_token_ = 0U;
-        album_art_backdrop_refresh_deferred_ =
-            album_art_backdrop_selected();
+        revoke_album_art_backdrop_source_authority();
+        clear_coherent_single_cover();
         artwork_cache_.cancel_all();
         gpu_scene_resources_.discard();
         gpu_renderer_.discard();
@@ -1745,10 +1910,363 @@ private:
         search_debounce_armed_ = false;
         animation_timer_running_ = false;
         animation_timer_interval_ms_ = 0U;
+        animation_timer_retry_posted_ = false;
         raster_pacing::reset(raster_animation_cadence_);
         pending_interaction_effects_.cancel();
         pending_selection_handoff_effects_.cancel();
         pending_navigation_settled_effects_.cancel();
+    }
+
+    int measure_title_extent(
+        std::wstring_view title) noexcept {
+        if (!m_hWnd || title.empty() ||
+            title.size() >
+                static_cast<std::size_t>(
+                    std::numeric_limits<INT>::max())) {
+            return 0;
+        }
+        const float font_size =
+            visual_style::row_font_size_dip *
+            dpi_scale(m_hWnd);
+        int extent = gpu_scene_resources_.measure_text_width(
+            title, font_size);
+        HDC dc = GetDC();
+        if (!dc) {
+            return extent;
+        }
+        {
+            Gdiplus::Graphics graphics(dc);
+            auto* font = font_cache_.get(
+                font_size,
+                Gdiplus::FontStyleRegular,
+                true);
+            if (font && font->GetLastStatus() == Gdiplus::Ok) {
+                Gdiplus::StringFormat format(
+                    Gdiplus::StringFormat::GenericTypographic());
+                format.SetFormatFlags(
+                    Gdiplus::StringFormatFlagsNoWrap |
+                    Gdiplus::StringFormatFlagsMeasureTrailingSpaces);
+                Gdiplus::RectF measured{};
+                const auto status = graphics.MeasureString(
+                    title.data(),
+                    static_cast<INT>(title.size()),
+                    font,
+                    Gdiplus::PointF(0.0F, 0.0F),
+                    &format,
+                    &measured);
+                if (status == Gdiplus::Ok &&
+                    std::isfinite(measured.Width)) {
+                    extent = std::max(
+                        extent,
+                        static_cast<int>(std::clamp<long>(
+                            std::lround(std::ceil(
+                                std::max(0.0F, measured.Width))),
+                            0L,
+                            static_cast<long>(
+                                std::numeric_limits<int>::max()))));
+                }
+            }
+        }
+        ReleaseDC(dc);
+        return extent;
+    }
+
+    struct Columns {
+        float left = 0.0f;
+        float thumbnail_x = 0.0f;
+        float thumbnail_width = 0.0f;
+        float artist_x = 0.0f;
+        float artist_width = 0.0f;
+        float album_x = 0.0f;
+        float album_width = 0.0f;
+        float year_x = 0.0f;
+        float year_width = 0.0f;
+        float tracks_x = 0.0f;
+        float tracks_width = 0.0f;
+    };
+
+    struct MarqueeCandidate {
+        table_interaction::MarqueeTarget target{};
+        std::wstring_view title{};
+
+        bool valid() const noexcept {
+            return target.valid() && !title.empty();
+        }
+    };
+
+    static int marquee_viewport_extent(float width) noexcept {
+        return static_cast<int>(std::clamp<long>(
+            std::lround(std::floor(std::max(0.0F, width))),
+            0L,
+            static_cast<long>(
+                std::numeric_limits<int>::max())));
+    }
+
+    Gdiplus::RectF visual_row_bounds(
+        const Layout& layout,
+        std::size_t visual_row) const noexcept {
+        if (layout.row_height <= 0.0F ||
+            visual_row < first_visible_row_) {
+            return {};
+        }
+        const auto relative = visual_row - first_visible_row_;
+        if (relative >= painted_rows(layout)) {
+            return {};
+        }
+        const auto bounds = layout_policy::visible_row_rect(
+            layout.policy, relative);
+        return {
+            static_cast<float>(bounds.x),
+            static_cast<float>(bounds.y),
+            static_cast<float>(bounds.width),
+            static_cast<float>(bounds.height)};
+    }
+
+    Gdiplus::RectF track_title_cell(
+        const Layout& layout,
+        const Columns& columns,
+        const Gdiplus::RectF& row_bounds) const noexcept {
+        const float scale = dpi_scale(m_hWnd);
+        const float number_x =
+            row_bounds.X + 20.0F * scale;
+        const float title_x = std::max(
+            number_x + 30.0F * scale,
+            layout.show_artist
+                ? columns.artist_x
+                : columns.album_x);
+        const float duration_x =
+            row_bounds.GetRight() -
+            58.0F * scale - 13.0F * scale;
+        return {
+            title_x,
+            row_bounds.Y,
+            std::max(
+                0.0F,
+                duration_x - title_x - 12.0F * scale),
+            row_bounds.Height};
+    }
+
+    MarqueeCandidate marquee_candidate_for_visual_row(
+        table_interaction::MarqueeSource source,
+        std::size_t visual_row,
+        const Layout& layout,
+        const Columns& columns) const noexcept {
+        MarqueeCandidate candidate;
+        if (source ==
+                table_interaction::MarqueeSource::none ||
+            visual_row == drilldown::no_index ||
+            visual_row < first_visible_row_ ||
+            visual_row - first_visible_row_ >=
+                painted_rows(layout)) {
+            return candidate;
+        }
+        const auto mapped = visual_row_at(visual_row);
+        if (!mapped.valid()) {
+            return candidate;
+        }
+        const auto* album =
+            album_for_projection(mapped.album);
+        if (!album || album->stable_id == 0U) {
+            return candidate;
+        }
+
+        candidate.target.source = source;
+        candidate.target.stable_album_token =
+            album->stable_id;
+        candidate.target.row = visual_row;
+        if (mapped.kind == drilldown::RowKind::album) {
+            candidate.target.item =
+                table_interaction::MarqueeItem::album;
+            candidate.target.viewport_extent_px =
+                marquee_viewport_extent(columns.album_width);
+            candidate.title = album->album;
+            return candidate;
+        }
+
+        const auto* runtime =
+            runtime_album_for_projection(mapped.album);
+        if (!runtime ||
+            mapped.track >= runtime->track_rows.size()) {
+            return {};
+        }
+        const auto& track = runtime->track_rows[mapped.track];
+        candidate.target.item =
+            table_interaction::MarqueeItem::track;
+        candidate.target.track_index = mapped.track;
+        candidate.target.viewport_extent_px =
+            marquee_viewport_extent(
+                track_title_cell(
+                    layout,
+                    columns,
+                    visual_row_bounds(layout, visual_row))
+                    .Width);
+        candidate.title = track.title.empty()
+                              ? std::wstring_view(L"Unknown title")
+                              : std::wstring_view(track.title);
+        return candidate;
+    }
+
+    MarqueeCandidate hovered_marquee_candidate(
+        const Layout& layout,
+        const Columns& columns) const noexcept {
+        if (!marquee_pointer_inside_) {
+            return {};
+        }
+        const auto hit = layout_policy::hit_test(
+            layout.policy,
+            marquee_pointer_position_.x,
+            marquee_pointer_position_.y,
+            first_visible_row_,
+            visual_row_count());
+        if (hit.region != layout_policy::HitRegion::row) {
+            return {};
+        }
+        const auto mapped = visual_row_at(hit.row);
+        if (!mapped.valid()) {
+            return {};
+        }
+        if (mapped.kind == drilldown::RowKind::album) {
+            if (hit.column !=
+                layout_policy::ColumnId::album) {
+                return {};
+            }
+        } else if (!contains(
+                       track_title_cell(
+                           layout,
+                           columns,
+                           visual_row_bounds(layout, hit.row)),
+                       marquee_pointer_position_)) {
+            return {};
+        }
+        return marquee_candidate_for_visual_row(
+            table_interaction::MarqueeSource::hovered,
+            hit.row,
+            layout,
+            columns);
+    }
+
+    bool same_marquee_candidate(
+        const table_interaction::MarqueeTarget& target) const noexcept {
+        const auto& current = marquee_state_.target();
+        return marquee_state_.active() &&
+               current.source == target.source &&
+               current.item == target.item &&
+               current.stable_album_token ==
+                   target.stable_album_token &&
+               current.track_index == target.track_index &&
+               current.row == target.row &&
+               current.viewport_extent_px ==
+                   target.viewport_extent_px;
+    }
+
+    void refresh_marquee_owner(
+        const Layout& layout) noexcept {
+        if (!panel_is_visible() || column_dragging_) {
+            reset_marquee();
+            return;
+        }
+        const auto columns = calculate_columns(layout);
+        const auto hovered =
+            hovered_marquee_candidate(layout, columns);
+        const auto highlighted =
+            marquee_candidate_for_visual_row(
+                table_interaction::MarqueeSource::highlighted,
+                selected_visual_row(),
+                layout,
+                columns);
+        const auto chosen_target =
+            table_interaction::choose_marquee_target(
+                hovered.target, highlighted.target);
+        const auto* chosen =
+            hovered.target.valid()
+                ? &hovered
+                : highlighted.target.valid()
+                      ? &highlighted
+                      : nullptr;
+        if (chosen && same_marquee_candidate(chosen_target)) {
+            return;
+        }
+
+        auto resolved = chosen_target;
+        if (chosen && chosen->valid()) {
+            resolved.text_extent_px =
+                measure_title_extent(chosen->title);
+        }
+        const auto previous_row = marquee_state_.row();
+        const bool previous_visual =
+            marquee_plan_.animating;
+        if (!marquee_state_.resolve(
+                resolved, GetTickCount64())) {
+            return;
+        }
+        marquee_plan_ = {};
+        if (previous_visual) {
+            safe_invalidate_visual_row(
+                previous_row, layout);
+        }
+        update_animation_timer();
+    }
+
+    void reset_marquee(
+        bool invalidate_previous = true,
+        bool reschedule_timer = true) noexcept {
+        if (!marquee_state_.active() &&
+            !marquee_plan_.eligible) {
+            return;
+        }
+        const auto previous_row = marquee_state_.row();
+        const bool had_visual = marquee_plan_.animating;
+        marquee_state_.reset();
+        marquee_plan_ = {};
+        if (invalidate_previous && had_visual) {
+            safe_invalidate_visual_row(
+                previous_row, current_layout());
+        }
+        if (reschedule_timer) {
+            update_animation_timer();
+        }
+    }
+
+    void refresh_marquee_plan(
+        ULONGLONG now) noexcept {
+        const auto previous = marquee_plan_;
+        marquee_plan_ = marquee_state_.sample(
+            now,
+            configuration_.marquee_hover_delay_ms,
+            dpi_percent(m_hWnd));
+        const bool visual_changed =
+            previous.animating != marquee_plan_.animating ||
+            std::fabs(
+                previous.offset_px -
+                marquee_plan_.offset_px) >= 0.01F;
+        if (visual_changed) {
+            safe_invalidate_visual_row(
+                marquee_state_.row(), current_layout());
+        }
+    }
+
+    bool marquee_animates_row(
+        std::size_t visual_row,
+        std::uint64_t stable_album_token,
+        table_interaction::MarqueeItem item,
+        std::size_t track_index =
+            table_interaction::no_row) const noexcept {
+        return marquee_plan_.animating &&
+               marquee_state_.row() == visual_row &&
+               marquee_state_.stable_album_token() ==
+                   stable_album_token &&
+               marquee_state_.item() == item &&
+               marquee_state_.track_index() == track_index &&
+               marquee_state_.overflow_px() > 0;
+    }
+
+    float marquee_text_extent_px(
+        float viewport_width) const noexcept {
+        return std::max(
+            viewport_width,
+            viewport_width +
+                static_cast<float>(
+                    marquee_state_.overflow_px()));
     }
 
     bool background_animation_active() const noexcept {
@@ -1782,7 +2300,22 @@ private:
             });
     }
 
-    void update_animation_timer() noexcept {
+    void request_animation_timer_retry_wake() noexcept {
+        if (!m_hWnd || animation_timer_retry_posted_) {
+            return;
+        }
+        animation_timer_retry_posted_ = true;
+        if (!::PostMessageW(
+                m_hWnd,
+                k_animation_timer_retry_message,
+                0,
+                0)) {
+            ::InvalidateRect(m_hWnd, nullptr, FALSE);
+        }
+    }
+
+    void update_animation_timer(
+        bool allow_retry_wake = true) noexcept {
         if (!m_hWnd) {
             return;
         }
@@ -1803,18 +2336,29 @@ private:
         } else if (!raster_animation_cadence_.active) {
             (void)start_raster_animation_cadence(now);
         }
-        const UINT desired_interval =
+        UINT desired_interval =
             raster_pacing::timer_interval(
-                render_state_.transitioning,
+                false,
                 media_active,
                 now,
                 raster_animation_cadence_);
+        refresh_marquee_plan(now);
+        if (marquee_plan_.next_wake_ms != 0U &&
+            IsWindowVisible()) {
+            desired_interval =
+                desired_interval == 0U
+                    ? marquee_plan_.next_wake_ms
+                    : std::min<UINT>(
+                          desired_interval,
+                          marquee_plan_.next_wake_ms);
+        }
         if (desired_interval == 0U) {
             if (animation_timer_running_) {
                 KillTimer(k_animation_timer);
             }
             animation_timer_running_ = false;
             animation_timer_interval_ms_ = 0U;
+            animation_timer_retry_posted_ = false;
             return;
         }
         if (!animation_timer_running_ ||
@@ -1822,7 +2366,6 @@ private:
             if (animation_timer_running_) {
                 KillTimer(k_animation_timer);
             }
-            animation_last_tick_ = now;
             animation_timer_running_ =
                 SetTimer(
                     k_animation_timer,
@@ -1832,6 +2375,11 @@ private:
                 animation_timer_running_
                     ? desired_interval
                     : 0U;
+            if (animation_timer_running_) {
+                animation_timer_retry_posted_ = false;
+            } else if (allow_retry_wake) {
+                request_animation_timer_retry_wake();
+            }
         }
     }
 
@@ -2049,9 +2597,7 @@ private:
                 configuration_.background_path_utf8 =
                     request.path_utf8;
                 configuration_.normalize();
-                album_art_backdrop_runtime_.cancel();
-                album_art_backdrop_request_identity_ = {};
-                album_art_backdrop_refresh_deferred_ = false;
+                revoke_album_art_backdrop_source_authority();
             } catch (...) {
                 log_console_diagnostic(
                     diagnostics::Event::background_failure,
@@ -2095,9 +2641,7 @@ private:
                 configuration_.background_path_utf8 =
                     background_replacement_request_->path_utf8;
                 configuration_.normalize();
-                album_art_backdrop_runtime_.cancel();
-                album_art_backdrop_request_identity_ = {};
-                album_art_backdrop_refresh_deferred_ = false;
+                revoke_album_art_backdrop_source_authority();
                 } catch (...) {
                     log_console_diagnostic(
                         diagnostics::Event::background_failure,
@@ -2349,6 +2893,20 @@ private:
         return 0;
     }
 
+    LRESULT on_animation_timer_retry(
+        UINT,
+        WPARAM,
+        LPARAM,
+        BOOL& handled) noexcept {
+        handled = TRUE;
+        if (!animation_timer_retry_posted_) {
+            return 0;
+        }
+        animation_timer_retry_posted_ = false;
+        update_animation_timer(false);
+        return 0;
+    }
+
     void log_console_diagnostic(
         diagnostics::Event event,
         const char* state,
@@ -2538,23 +3096,23 @@ private:
             return;
         }
         const auto relative = visual_row - first_visible_row_;
-        if (relative >= visible_rows(layout)) {
+        if (relative >= painted_rows(layout)) {
             return;
         }
-        safe_invalidate_rect(
-            Gdiplus::RectF(
-                layout.rows.X,
-                layout.rows.Y +
-                    static_cast<float>(relative) *
-                        layout.row_height,
-                layout.rows.Width,
-                layout.row_height));
+        safe_invalidate_rect(visual_row_bounds(layout, visual_row));
     }
 
     void apply_menu_effects(
         menu_policy::Effects effects) noexcept {
         if (menu_policy::empty(effects)) {
             return;
+        }
+        if (effects.reset_marquee ||
+            effects.invalidation ==
+                menu_policy::Invalidation::table ||
+            effects.invalidation ==
+                menu_policy::Invalidation::full) {
+            reset_marquee();
         }
         if (effects.reveal_selection) {
             reveal_selected(current_layout());
@@ -2568,6 +3126,11 @@ private:
         }
         if (effects.update_animation_timer) {
             update_animation_timer();
+        }
+        if (effects.invalidation ==
+            menu_policy::Invalidation::full) {
+            splitter_artwork_fallback_active_ = false;
+            synchronize_mosaic_window(current_layout());
         }
         switch (effects.invalidation) {
         case menu_policy::Invalidation::stage:
@@ -2585,6 +3148,15 @@ private:
         case menu_policy::Invalidation::none:
         default:
             break;
+        }
+        if (effects.reset_marquee ||
+            effects.invalidation ==
+                menu_policy::Invalidation::table ||
+            effects.invalidation ==
+                menu_policy::Invalidation::full) {
+            schedule_interaction_commit(
+                interaction::DeferredEffect::
+                    refresh_marquee_owner);
         }
     }
 
@@ -2605,6 +3177,17 @@ private:
         if (batch.empty()) {
             return;
         }
+        const bool repaint_full_layout =
+            interaction::has_effect(
+                batch.effects,
+                interaction::DeferredEffect::
+                    repaint_full_layout);
+        if (interaction::has_effect(
+                batch.effects,
+                interaction::DeferredEffect::
+                    refresh_marquee_owner)) {
+            refresh_marquee_owner(current_layout());
+        }
         if (interaction::has_effect(
                 batch.effects,
                 interaction::DeferredEffect::refresh_palette)) {
@@ -2616,10 +3199,21 @@ private:
                     refresh_artwork_requests)) {
             schedule_artwork_request_update();
         }
+        if (repaint_full_layout) {
+            safe_invalidate();
+            return;
+        }
         if (interaction::has_effect(
                 batch.effects,
                 interaction::DeferredEffect::repaint_stage)) {
             safe_invalidate_rect(current_layout().stage);
+        }
+        if (interaction::has_effect(
+                batch.effects,
+                interaction::DeferredEffect::repaint_table)) {
+            const auto layout = current_layout();
+            safe_invalidate_rect(layout.column_header);
+            safe_invalidate_rect(layout.rows);
         }
         if (interaction::has_effect(
                 batch.effects,
@@ -2662,6 +3256,12 @@ private:
         const interaction::EffectBatch& batch) noexcept {
         if (interaction::has_effect(
                 batch.effects,
+                interaction::DeferredEffect::
+                    request_selected_artwork)) {
+            request_selected_stage_artwork();
+        }
+        if (interaction::has_effect(
+                batch.effects,
                 interaction::DeferredEffect::publish_selection)) {
             publish_selected_album();
         }
@@ -2698,10 +3298,11 @@ private:
         if (!m_hWnd) {
             return;
         }
-        if (interaction::has_effect(
-                effects,
-                interaction::DeferredEffect::publish_selection) &&
-            pending_selection_handoff_effects_.note(effects)) {
+        const auto handoff_effects =
+            interaction::fixed_handoff_effects(effects);
+        if (handoff_effects != interaction::DeferredEffect::none &&
+            pending_selection_handoff_effects_.note(
+                handoff_effects)) {
             // Unlike SetTimer calls for the trailing heavy-work debounce, this
             // call occurs only on the empty-to-pending edge. Further input
             // updates the latest target without moving the 64 ms deadline.
@@ -2717,7 +3318,7 @@ private:
         }
         effects = interaction::without_effect(
             effects,
-            interaction::DeferredEffect::publish_selection);
+            handoff_effects);
         if (!pending_navigation_settled_effects_.note(effects)) {
             return;
         }
@@ -3064,6 +3665,13 @@ private:
 
         if (!value->snapshot || value->report.failed ||
             !value->track_to_runtime.current_for(value->generation)) {
+            library_refresh_unavailable_ =
+                lv::runtime_policy::refresh_unavailable_after_build(
+                    library_refresh_unavailable_, true);
+            log_console_diagnostic(
+                diagnostics::Event::library_commit,
+                value->report.truncated ? "capacity-rejected" : "failed",
+                value->report.input_count);
             // Keep the last coherent snapshot on allocation/metadata failure.
             // A transient refresh must never blank or corrupt a working panel.
             safe_invalidate();
@@ -3330,6 +3938,16 @@ private:
             completion.bundle->search_text == search_text_;
 
         if (current) {
+            reset_marquee();
+            const auto old_library_generation =
+                runtime_library_ ? runtime_library_->generation : 0U;
+            const auto incoming_library_generation =
+                completion.runtime
+                    ? completion.runtime->generation
+                    : 0U;
+            if (old_library_generation != incoming_library_generation) {
+                clear_coherent_single_cover();
+            }
             const auto old_token =
                 completion.preserve_selection
                     ? selected_token()
@@ -3339,6 +3957,11 @@ private:
 
             runtime_library_ = std::move(completion.runtime);
             projection_bundle_ = std::move(completion.bundle);
+            library_refresh_unavailable_ =
+                lv::runtime_policy::refresh_unavailable_after_publish(
+                    library_refresh_unavailable_,
+                    runtime_library_->generation,
+                    requested_library_generation_);
             log_console_diagnostic(
                 diagnostics::Event::projection_commit,
                 "accepted",
@@ -3400,12 +4023,11 @@ private:
 
             render_state_.mode = configuration_.render_mode;
             render_state_.focused_album = selected_row_;
-            render_state_.transition_from = selected_row_;
-            render_state_.transition_to = selected_row_;
-            render_state_.transition_progress = 1.0f;
-            render_state_.transitioning = false;
             render_state_ = mode_state::normalize(
                 render_state_, projection_count());
+            selected_row_ = render_state_.focused_album;
+            mosaic_window_first_ = lv::no_album;
+            synchronize_mosaic_window(current_layout());
             reveal_selected(current_layout());
             view_generation_ =
                 cache_policy::next_generation(view_generation_);
@@ -3420,6 +4042,9 @@ private:
             recompute_selected_palette();
             apply_external_follow_target();
             synchronize_album_art_backdrop_target();
+            schedule_interaction_commit(
+                interaction::DeferredEffect::
+                    refresh_marquee_owner);
             schedule_artwork_request_update();
             safe_invalidate();
             retire_library_state(
@@ -3570,6 +4195,9 @@ private:
                 cache_policy::next_generation(view_generation_);
         }
         schedule_artwork_request_update();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
         safe_invalidate();
         return true;
     }
@@ -3582,6 +4210,9 @@ private:
         collapse_drilldown();
         reveal_selected(current_layout());
         schedule_artwork_request_update();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
         safe_invalidate();
         return true;
     }
@@ -3673,7 +4304,9 @@ private:
                           repaint_row_viewport
                     : interaction::DeferredEffect::repaint_rows;
             schedule_interaction_commit(
-                repaint_effect,
+                repaint_effect |
+                    interaction::DeferredEffect::
+                        refresh_marquee_owner,
                 previous_visual,
                 current_visual);
             if (first_visible_row_ != previous_first) {
@@ -3708,7 +4341,9 @@ private:
                 ? interaction::DeferredEffect::repaint_row_viewport
                 : interaction::DeferredEffect::repaint_rows;
         schedule_interaction_commit(
-            repaint_effect,
+            repaint_effect |
+                interaction::DeferredEffect::
+                    refresh_marquee_owner,
             previous_visual,
             current_visual);
         if (first_visible_row_ != previous_first) {
@@ -3886,10 +4521,15 @@ private:
         const float scale = dpi_scale(m_hWnd);
         layout_policy::Options options;
         options.artwork_percent =
-            configuration_.artwork_region_percent;
+            splitter_dragging_
+                ? splitter_preview_percent_
+                : configuration_.artwork_region_percent;
         options.artwork_table_gap_dip =
             configuration_.artwork_table_gap_dip;
-        options.toolbar_height_dip = 50;
+        options.toolbar_height_dip =
+            toolbar_splitter_dragging_
+                ? toolbar_splitter_preview_height_dip_
+                : configuration_.search_toolbar_height_dip;
         options.column_header_height_dip = 30;
         options.row_height_dip =
             visual_style::comfortable_row_height_dip(
@@ -3898,30 +4538,19 @@ private:
             configuration_.thumbnail_size_dip + 8;
         options.horizontal_padding_dip = 12;
         options.column_gap_dip = 12;
+        options.show_thumbnail = configuration_.show_thumbnails;
+        options.show_year = configuration_.show_year;
+        options.show_tracks = configuration_.show_track_count;
+        options.column_width_profile =
+            column_dragging_
+                ? column_drag_preview_profile_
+                : configuration_.table_column_width_profile;
         const int dpi_percent = std::clamp(
             static_cast<int>(std::lround(scale * 100.0f)),
             50,
             400);
         layout.policy = layout_policy::calculate(
             width, height, dpi_percent, options);
-        const int compact_artwork_height =
-            visual_style::compact_artwork_region_height_px(
-                configuration_.render_mode,
-                width,
-                layout.policy.artwork.height,
-                dpi_percent);
-        if (compact_artwork_height < layout.policy.artwork.height) {
-            const auto compact_region_height =
-                static_cast<std::int64_t>(compact_artwork_height) +
-                layout.policy.artwork_table_gap.height;
-            options.artwork_region_height_cap_px =
-                static_cast<int>(std::min<std::int64_t>(
-                    compact_region_height,
-                    std::numeric_limits<int>::max()));
-            layout.policy = layout_policy::calculate(
-                width, height, dpi_percent, options);
-        }
-
         const auto to_rect = [](const layout_policy::Rect& value) {
             return Gdiplus::RectF(
                 static_cast<float>(value.x),
@@ -3931,6 +4560,7 @@ private:
         };
         layout.client = to_rect(layout.policy.client);
         layout.stage = to_rect(layout.policy.artwork);
+        layout.browser = to_rect(layout.policy.browser);
         layout.toolbar = to_rect(layout.policy.toolbar);
         layout.column_header =
             to_rect(layout.policy.column_header);
@@ -3968,22 +4598,95 @@ private:
             std::max(0L, rect.bottom - rect.top));
     }
 
+    mosaic_policy::Plan mosaic_plan(
+        const Layout& layout) const noexcept {
+        return mosaic_policy::calculate(
+            layout.stage.X,
+            layout.stage.Y,
+            layout.stage.Width,
+            layout.stage.Height,
+            dpi_percent(m_hWnd),
+            projection_count(),
+            selected_row_,
+            mosaic_window_first_);
+    }
+
+    Gdiplus::RectF single_cover_bounds(
+        const Layout& layout) const noexcept {
+        const float maximum = static_cast<float>(
+            artwork_size::stage_metrics(
+                lv::RenderMode::single_cover,
+                layout.stage.Width,
+                layout.stage.Height,
+                dpi_scale(m_hWnd))
+                .cover_extent_px);
+        const float size = static_cast<float>(
+            artwork_size::single_cover_display_extent(
+                maximum,
+                configuration_.single_cover_size_percent));
+        return Gdiplus::RectF(
+            layout.stage.X +
+                (layout.stage.Width - size) * 0.5F,
+            visual_style::artwork_content_y(
+                lv::RenderMode::single_cover,
+                layout.stage.Y,
+                layout.stage.Height,
+                size,
+                dpi_percent(m_hWnd)),
+            size,
+            size);
+    }
+
+    void synchronize_mosaic_window(
+        const Layout& layout) noexcept {
+        if (configuration_.render_mode !=
+                lv::RenderMode::mosaic_wall ||
+            selected_row_ == lv::no_album ||
+            projection_count() == 0U) {
+            mosaic_window_first_ = lv::no_album;
+            return;
+        }
+        mosaic_window_first_ = mosaic_plan(layout).first;
+    }
+
     std::size_t visible_rows(const Layout& layout) const noexcept {
         return layout_policy::visible_row_capacity(layout.policy);
     }
 
+    std::size_t painted_rows(const Layout& layout) const noexcept {
+        return layout_policy::painted_row_capacity(layout.policy);
+    }
+
+    lv::virtualization_policy::VirtualWindow table_row_window(
+        const Layout& layout) const noexcept {
+        return lv::virtualization_policy::calculate_preserving_first(
+            visual_row_count(),
+            first_visible_row_,
+            painted_rows(layout),
+            static_cast<std::size_t>(configuration_.overscan_rows));
+    }
+
+
     void clamp_first_visible(const Layout& layout) noexcept {
+        const auto previous = first_visible_row_;
         const auto rows = visible_rows(layout);
         first_visible_row_ = std::min(
             first_visible_row_,
             layout_policy::maximum_first_row(
                 visual_row_count(), rows));
+        if (first_visible_row_ != previous) {
+            reset_marquee(false);
+        }
     }
 
     void reveal_selected(const Layout& layout) noexcept {
+        const auto previous = first_visible_row_;
         if (selected_row_ == lv::no_album ||
             projection_count() == 0U) {
             first_visible_row_ = 0U;
+            if (first_visible_row_ != previous) {
+                reset_marquee(false);
+            }
             return;
         }
         const auto rows = visible_rows(layout);
@@ -4000,6 +4703,9 @@ private:
                 visual_row_count(),
                 rows,
                 visual);
+        if (first_visible_row_ != previous) {
+            reset_marquee(false);
+        }
     }
 
     std::size_t projection_row_for_runtime(
@@ -4016,11 +4722,13 @@ private:
         std::size_t row,
         bool animate,
         bool publish) noexcept {
+        (void)animate;
         if (row >= projection_count()) {
             return;
         }
         if (row == selected_row_) {
             const auto layout = current_layout();
+            adopt_selected_cover_if_resident(layout);
             const auto previous_first = first_visible_row_;
             reveal_selected(layout);
             const auto visual = selected_visual_row();
@@ -4030,11 +4738,13 @@ private:
                           repaint_row_viewport
                     : interaction::DeferredEffect::repaint_rows;
             schedule_interaction_commit(
-                repaint_effect,
+                repaint_effect |
+                    interaction::DeferredEffect::
+                        refresh_marquee_owner,
                 visual,
                 visual);
             auto settled_effects =
-                interaction::DeferredEffect::none;
+                interaction::DeferredEffect::request_selected_artwork;
             if (publish) {
                 settled_effects = settled_effects |
                     interaction::DeferredEffect::publish_selection;
@@ -4064,23 +4774,19 @@ private:
                     : -static_cast<std::int64_t>(
                           selected_row_ - row);
             render_state_.mode = configuration_.render_mode;
-            const bool animate_transition =
-                navigation_animation_gate_.allow(
-                    GetTickCount64(),
-                    animate && configuration_.animation_enabled,
-                    render_state_.transitioning);
             render_state_ = mode_state::navigate(
                 render_state_,
                 projection_count(),
                 delta,
-                configuration_.wrap_cover_navigation,
-                animate_transition);
+                configuration_.wrap_cover_navigation);
             selected_row_ = render_state_.focused_album;
         }
+        synchronize_mosaic_window(layout);
         reveal_selected(layout);
         view_generation_ =
             cache_policy::next_generation(view_generation_);
         synchronize_album_art_backdrop_target();
+        adopt_selected_cover_if_resident(layout);
         // Selection identity is authoritative now. Clear the previous
         // album's palette immediately; the frame commit repaints its bounded
         // consumers with neutral colors while the settled commit extracts
@@ -4095,6 +4801,7 @@ private:
             interaction::DeferredEffect::repaint_toolbar |
             row_repaint_effect;
         auto settled_effects =
+            interaction::DeferredEffect::request_selected_artwork |
             interaction::DeferredEffect::refresh_palette |
             interaction::DeferredEffect::refresh_artwork_requests;
         if (publish) {
@@ -4103,12 +4810,10 @@ private:
         }
         const auto current_visual = selected_visual_row();
         schedule_interaction_commit(
-            frame_effects, previous_visual, current_visual);
+            frame_effects |
+                interaction::DeferredEffect::refresh_marquee_owner,
+            previous_visual, current_visual);
         schedule_navigation_settled_commit(settled_effects);
-        // A second rapid input may have snapped an active transition. Update
-        // the timer in both directions so it cannot continue invalidating the
-        // stage after the snap.
-        update_animation_timer();
     }
 
     void move_selection(std::int64_t delta) noexcept {
@@ -4428,12 +5133,18 @@ private:
         }
         key.album_token = album->stable_id;
         key.render_class = render_class;
+        const auto& sizing_layout =
+            render_class == 0U && splitter_dragging_
+                ? splitter_committed_layout_
+                : layout;
         const double target_pixels =
             render_class == 0U
                 ? artwork_size::stage_metrics(
                       configuration_.render_mode,
-                      static_cast<double>(layout.stage.Width),
-                      static_cast<double>(layout.stage.Height),
+                      static_cast<double>(
+                          sizing_layout.stage.Width),
+                      static_cast<double>(
+                          sizing_layout.stage.Height),
                       static_cast<double>(dpi_scale(m_hWnd)))
                       .cover_extent_px
                 : std::max(24.0, static_cast<double>(layout.thumbnail));
@@ -4448,6 +5159,30 @@ private:
     bool album_art_backdrop_selected() const noexcept {
         return configuration_.background_source ==
                background_policy::SourceMode::album_art_backdrop;
+    }
+
+    album_backdrop::PresentationMode
+    album_art_backdrop_presentation_mode() const noexcept {
+        return album_backdrop::presentation_mode(
+            configuration_.album_art_blur_percent);
+    }
+
+    void cancel_album_art_backdrop_preparation() noexcept {
+        album_art_backdrop_runtime_.cancel();
+        album_art_backdrop_request_identity_ = {};
+    }
+
+    void revoke_album_art_backdrop_source_authority() noexcept {
+        cancel_album_art_backdrop_preparation();
+        album_art_backdrop_owner_identity_ = {};
+        album_art_backdrop_source_token_ = 0U;
+        album_art_backdrop_encoded_owner_ = {};
+        album_art_backdrop_pixel_owner_ = {};
+        album_art_backdrop_direct_owner_ = {};
+        album_art_backdrop_encoded_failure_identity_ = {};
+        album_art_backdrop_pixel_failure_identity_ = {};
+        album_art_backdrop_pixel_capture_allowed_ = false;
+        album_art_backdrop_refresh_deferred_ = false;
     }
 
     void synchronize_album_art_backdrop_target() noexcept {
@@ -4467,11 +5202,7 @@ private:
         album_art_backdrop_selection_generation_ =
             cache_policy::next_generation(
                 album_art_backdrop_selection_generation_);
-        album_art_backdrop_runtime_.cancel();
-        album_art_backdrop_request_identity_ = {};
-        album_art_backdrop_refresh_deferred_ =
-            album_art_backdrop_selected() &&
-            library_generation != 0U && token != 0U;
+        revoke_album_art_backdrop_source_authority();
     }
 
     album_backdrop::Key
@@ -4488,7 +5219,10 @@ private:
     }
 
     bool album_art_backdrop_ready() const noexcept {
-        return album_art_backdrop_ &&
+        return album_art_backdrop_presentation_mode() ==
+                   album_backdrop::PresentationMode::
+                       prepared_derivative &&
+               album_art_backdrop_ &&
                album_backdrop::valid(
                    album_art_backdrop_identity_) &&
                album_backdrop::same(
@@ -4497,6 +5231,11 @@ private:
     }
 
     bool album_art_backdrop_presentable() const noexcept {
+        if (album_art_backdrop_presentation_mode() !=
+            album_backdrop::PresentationMode::
+                prepared_derivative) {
+            return false;
+        }
         const auto replacement_state =
             album_art_backdrop_refresh_deferred_
                 ? album_backdrop::ReplacementState::deferred
@@ -4512,26 +5251,90 @@ private:
                    replacement_state);
     }
 
+    bool album_art_backdrop_direct_ready() const noexcept {
+        return album_art_backdrop_selected() &&
+               album_art_backdrop_presentation_mode() ==
+                   album_backdrop::PresentationMode::
+                       exact_resident &&
+               album_art_backdrop_direct_owner_.is_valid() &&
+               album_backdrop::same_authority(
+                   album_art_backdrop_owner_identity_,
+                   selected_album_art_backdrop_key());
+    }
+
+    bool album_art_backdrop_uniform_ready() const noexcept {
+        return album_art_backdrop_selected() &&
+               album_art_backdrop_presentation_mode() ==
+                   album_backdrop::PresentationMode::
+                       uniform_mean &&
+               palette_.mean_valid &&
+               album_backdrop::same_authority(
+                   album_art_backdrop_owner_identity_,
+                   selected_album_art_backdrop_key());
+    }
+
     void queue_selected_album_art_backdrop(
         const Layout& layout,
-        bool request_missing_owner = true) noexcept {
+        bool request_missing_owner = true,
+        bool allow_pixel_capture = false) noexcept {
         synchronize_album_art_backdrop_target();
         if (!album_art_backdrop_selected()) {
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = false;
+            revoke_album_art_backdrop_source_authority();
             return;
         }
+        album_art_backdrop_pixel_capture_allowed_ =
+            album_art_backdrop_pixel_capture_allowed_ ||
+            allow_pixel_capture;
         if (!panel_is_visible()) {
             album_art_backdrop_refresh_deferred_ = true;
             return;
         }
+        album_art_backdrop_refresh_deferred_ = false;
+
         const auto artwork_key = artwork_key_for_row(
             selected_row_,
             layout,
             0U);
-        auto owner = artwork_cache_.get(artwork_key);
-        if (!owner.is_valid()) {
-            album_art_backdrop_refresh_deferred_ = true;
+        const auto resident =
+            artwork_cache_.get_resident(artwork_key);
+        if (resident.valid()) {
+            artwork_cache_.touch(artwork_key);
+            if (resident.stable_token !=
+                album_art_backdrop_source_token_) {
+                const bool capture_allowed =
+                    album_art_backdrop_pixel_capture_allowed_;
+                revoke_album_art_backdrop_source_authority();
+                album_art_backdrop_pixel_capture_allowed_ =
+                    capture_allowed;
+                album_art_backdrop_source_token_ =
+                    resident.stable_token;
+
+                fb2k::memBlockRef encoded_owner;
+                try {
+                    encoded_owner = resident.image->sourceData();
+                } catch (...) {
+                }
+                if (!encoded_owner.is_empty() &&
+                    encoded_owner->size() > 0U &&
+                    encoded_owner->size() <=
+                        album_backdrop::maximum_encoded_bytes) {
+                    album_art_backdrop_encoded_owner_ =
+                        std::move(encoded_owner);
+                } else {
+                    album_art_backdrop_encoded_owner_ = {};
+                }
+            }
+            album_art_backdrop_direct_owner_ = resident.image;
+            album_art_backdrop_owner_identity_ =
+                selected_album_art_backdrop_key();
+        }
+
+        const auto key = selected_album_art_backdrop_key();
+        const bool exact_resident_available =
+            album_art_backdrop_direct_owner_.is_valid() &&
+            album_backdrop::same_authority(
+                album_art_backdrop_owner_identity_, key);
+        if (!exact_resident_available) {
             if (request_missing_owner) {
                 request_artwork_row(
                     selected_row_,
@@ -4541,37 +5344,14 @@ private:
             }
             return;
         }
-        artwork_cache_.touch(artwork_key);
-        fb2k::memBlockRef encoded_owner;
-        try {
-            encoded_owner = owner->sourceData();
-        } catch (...) {
-        }
-        if (encoded_owner.is_empty() ||
-            encoded_owner->size() == 0U ||
-            encoded_owner->size() >
-                album_backdrop::maximum_encoded_bytes) {
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_source_token_ = 0U;
+
+        if (album_art_backdrop_presentation_mode() !=
+            album_backdrop::PresentationMode::
+                prepared_derivative) {
+            cancel_album_art_backdrop_preparation();
             album_art_backdrop_refresh_deferred_ = false;
             return;
         }
-        const auto source_token =
-            static_cast<std::uint64_t>(
-                reinterpret_cast<std::uintptr_t>(
-                    encoded_owner.get_ptr()));
-        if (source_token == 0U) {
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = false;
-            return;
-        }
-        if (source_token != album_art_backdrop_source_token_) {
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_source_token_ = source_token;
-        }
-        const auto key = selected_album_art_backdrop_key();
         if (!album_backdrop::valid(key) ||
             album_art_backdrop_ready()) {
             album_art_backdrop_request_identity_ = {};
@@ -4582,13 +5362,65 @@ private:
                 album_art_backdrop_request_identity_, key)) {
             return;
         }
-        if (album_art_backdrop_runtime_.request(
-                key, std::move(encoded_owner))) {
+
+        const bool encoded_available =
+            !album_art_backdrop_encoded_owner_.is_empty() &&
+            album_art_backdrop_encoded_owner_->size() > 0U &&
+            album_art_backdrop_encoded_owner_->size() <=
+                album_backdrop::maximum_encoded_bytes;
+        const bool encoded_failed =
+            album_backdrop::same_authority(
+                album_art_backdrop_encoded_failure_identity_,
+                key);
+        const bool pixels_available =
+            album_art_backdrop_pixel_owner_ &&
+            album_art_backdrop_pixel_owner_->valid();
+        const bool pixels_failed =
+            album_backdrop::same_authority(
+                album_art_backdrop_pixel_failure_identity_,
+                key);
+        auto action = album_backdrop::preparation_action(
+            key.blur_percent,
+            exact_resident_available,
+            encoded_available,
+            encoded_failed,
+            pixels_available,
+            album_art_backdrop_pixel_capture_allowed_,
+            pixels_failed);
+
+        if (action ==
+            album_backdrop::PreparationAction::capture_pixels) {
+            auto* native = static_cast<Gdiplus::Bitmap*>(
+                album_art_backdrop_direct_owner_->getNative());
+            album_art_backdrop_pixel_owner_ =
+                capture_album_art_backdrop_pixels(native);
+            if (!album_art_backdrop_pixel_owner_ ||
+                !album_art_backdrop_pixel_owner_->valid()) {
+                album_art_backdrop_pixel_owner_ = {};
+                album_art_backdrop_pixel_failure_identity_ = key;
+                return;
+            }
+            action =
+                album_backdrop::PreparationAction::request_pixels;
+        }
+
+        bool submitted = false;
+        if (action ==
+            album_backdrop::PreparationAction::request_encoded) {
+            submitted = album_art_backdrop_runtime_.request_encoded(
+                key, album_art_backdrop_encoded_owner_);
+        } else if (
+            action ==
+            album_backdrop::PreparationAction::request_pixels) {
+            submitted = album_art_backdrop_runtime_.request_pixels(
+                key, album_art_backdrop_pixel_owner_);
+        }
+        if (submitted) {
             album_art_backdrop_request_identity_ = key;
             album_art_backdrop_refresh_deferred_ = false;
         } else {
             album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = true;
+            album_art_backdrop_refresh_deferred_ = false;
         }
     }
 
@@ -4603,12 +5435,42 @@ private:
         }
         const auto current =
             selected_album_art_backdrop_key();
-        if (!result || !result->prepared ||
-            !result->bitmap ||
+        if (!result ||
             !album_art_backdrop_selected() ||
             !panel_is_visible() ||
             !album_backdrop::same(result->key, current)) {
             return;
+        }
+        if (!result->prepared || !result->bitmap) {
+            if (result->source_kind ==
+                AlbumArtBackdropSourceKind::encoded) {
+                album_art_backdrop_encoded_failure_identity_ =
+                    result->key;
+                if (album_art_backdrop_pixel_capture_allowed_) {
+                    queue_selected_album_art_backdrop(
+                        current_layout(), false, true);
+                }
+            } else if (
+                result->source_kind ==
+                AlbumArtBackdropSourceKind::pixels) {
+                album_art_backdrop_pixel_failure_identity_ =
+                    result->key;
+            }
+            return;
+        }
+        if (result->source_kind ==
+            AlbumArtBackdropSourceKind::pixels) {
+            if (!result->working_owner ||
+                !result->working_owner->valid()) {
+                album_art_backdrop_pixel_failure_identity_ =
+                    result->key;
+                return;
+            }
+            album_art_backdrop_pixel_owner_ =
+                std::move(result->working_owner);
+            album_art_backdrop_pixel_failure_identity_ = {};
+        } else {
+            album_art_backdrop_encoded_failure_identity_ = {};
         }
         if (album_art_backdrop_) {
             gpu_renderer_.discard_bitmap(
@@ -4623,7 +5485,6 @@ private:
         album_art_backdrop_refresh_deferred_ = false;
         safe_invalidate_rect(current_layout().stage);
     }
-
     void request_artwork_row(
         std::size_t row,
         const Layout& layout,
@@ -4658,63 +5519,19 @@ private:
         if (selected_row_ == lv::no_album) {
             return;
         }
-        const auto emit_offset = [&](int offset) {
-            const auto row = offset_row(selected_row_, offset);
+        if (configuration_.render_mode ==
+                lv::RenderMode::single_cover) {
+            callback(selected_row_);
+            return;
+        }
+        const auto plan = mosaic_plan(layout);
+        for (std::size_t item = 0U;
+             item < plan.visible_count();
+             ++item) {
+            const auto row = plan.row_at(item);
             if (row != lv::no_album) {
                 callback(row);
             }
-        };
-        switch (configuration_.render_mode) {
-        case lv::RenderMode::single_cover:
-            callback(selected_row_);
-            break;
-        case lv::RenderMode::binder_flip: {
-            const auto emit_page = [&](std::size_t first) {
-                for (std::size_t offset = 0U; offset < 4U; ++offset) {
-                    const auto row = first + offset;
-                    if (row < projection_count()) {
-                        callback(row);
-                    }
-                }
-            };
-            emit_page((selected_row_ / 4U) * 4U);
-            if (render_state_.transitioning &&
-                render_state_.transition_from != lv::no_album) {
-                emit_page(
-                    (render_state_.transition_from / 4U) * 4U);
-            }
-            break;
-        }
-        case lv::RenderMode::cover_flow:
-            for (int offset = -3; offset <= 3; ++offset) {
-                emit_offset(offset);
-            }
-            break;
-        case lv::RenderMode::shelf:
-            for (int offset = -4; offset <= 4; ++offset) {
-                emit_offset(offset);
-            }
-            break;
-        case lv::RenderMode::mosaic_wall: {
-            const auto metrics = artwork_size::stage_metrics(
-                configuration_.render_mode,
-                layout.stage.Width,
-                layout.stage.Height,
-                dpi_scale(m_hWnd));
-            const auto count =
-                metrics.columns * metrics.rows;
-            const auto half = count / 2U;
-            const auto first =
-                selected_row_ > half ? selected_row_ - half : 0U;
-            for (std::size_t item = 0U; item < count; ++item) {
-                const auto row = first + item;
-                if (row >= projection_count()) {
-                    break;
-                }
-                callback(row);
-            }
-            break;
-        }
         }
     }
 
@@ -4736,15 +5553,7 @@ private:
             return;
         }
         const auto layout = current_layout();
-        const auto rows = visible_rows(layout);
-        const auto display_rows = visual_row_count();
-        const auto row_window =
-            lv::virtualization_policy::calculate(
-                display_rows,
-                first_visible_row_,
-                rows,
-                static_cast<std::size_t>(
-                    configuration_.overscan_rows));
+        const auto row_window = table_row_window(layout);
 
         // Submit every image that can affect the current frame before any
         // speculative work. This mirrors foobar2000's native owner-data
@@ -4759,7 +5568,7 @@ private:
             // above. A miss is completed by that same render-class-0 host
             // request and on_artwork_ready(), never a backdrop-specific load.
             queue_selected_album_art_backdrop(
-                layout, false);
+                layout, false, true);
         }
         if (layout.show_thumbnail) {
             for (std::size_t visual_row = row_window.first_visible;
@@ -4830,23 +5639,174 @@ private:
         // Rapid wheel, resize, selection, and search changes therefore
         // collapse instead of synchronously probing hundreds of cache keys
         // for every intermediate state.
-        SetTimer(
-            k_artwork_refresh_timer,
-            k_artwork_refresh_ms,
-            nullptr);
+        const bool timer_armed =
+            SetTimer(
+                k_artwork_refresh_timer,
+                k_artwork_refresh_ms,
+                nullptr) != 0U;
+        if (interaction::timer_fallback(timer_armed) ==
+            interaction::TimerFallback::request_immediately) {
+            // A timer allocation failure may cost one synchronous bounded
+            // request pass, but it must not strand the visible working set.
+            update_artwork_requests();
+        }
+    }
+
+    struct ArtworkPresentation final {
+        fb2k::imageRef image;
+        stage_artwork::OwnerKey owner{};
+        std::uint64_t revision = 0U;
+
+        bool available() const noexcept {
+            return image.is_valid();
+        }
+    };
+
+    stage_artwork::OwnerKey stage_artwork_owner(
+        const ArtworkCacheRuntime::Key& key) const noexcept {
+        return {
+            runtime_library_ ? runtime_library_->generation : 0U,
+            key.album_token,
+            key.size.pixel_width,
+            key.size.pixel_height,
+            key.size.dpi_percent,
+            key.render_class};
+    }
+
+    bool coherent_single_cover_available() const noexcept {
+        return coherent_single_cover_image_.is_valid() &&
+               coherent_single_cover_owner_.valid();
+    }
+
+    void clear_coherent_single_cover() noexcept {
+        coherent_single_cover_image_ = {};
+        coherent_single_cover_owner_ = {};
+        coherent_single_cover_revision_ = 0U;
+    }
+
+    bool adopt_selected_cover_if_resident(
+        const Layout& layout) noexcept {
+        ArtworkCacheRuntime::Key key;
+        stage_artwork::OwnerKey target;
+        fb2k::imageRef exact_image;
+        const bool single_cover_active =
+            configuration_.render_mode ==
+                lv::RenderMode::single_cover;
+        if (single_cover_active && runtime_library_ &&
+            runtime_library_->generation != 0U &&
+            selected_row_ != lv::no_album) {
+            key = artwork_key_for_row(
+                selected_row_, layout, 0U);
+            target = stage_artwork_owner(key);
+            exact_image = artwork_cache_.get(key);
+        }
+
+        const bool exact_available =
+            exact_image.is_valid() && target.valid();
+        const bool retained_available =
+            coherent_single_cover_available();
+        const auto decision = stage_artwork::plan(
+            target,
+            target,
+            exact_available,
+            coherent_single_cover_owner_,
+            retained_available,
+            single_cover_active);
+        if (decision.clear_retained_owner) {
+            clear_coherent_single_cover();
+        }
+        if (!decision.adopt_exact_owner || !exact_available) {
+            return decision.clear_retained_owner;
+        }
+
+        artwork_cache_.touch(key);
+        coherent_single_cover_image_ = std::move(exact_image);
+        coherent_single_cover_owner_ = decision.presented_owner;
+        coherent_single_cover_revision_ =
+            gpu_artwork_revision(coherent_single_cover_owner_);
+        return true;
+    }
+
+    void request_selected_stage_artwork() noexcept {
+        if (!m_hWnd || !panel_is_visible()) {
+            artwork_refresh_deferred_ = true;
+            return;
+        }
+        if (!runtime_library_ ||
+            runtime_library_->generation == 0U ||
+            selected_row_ == lv::no_album) {
+            (void)adopt_selected_cover_if_resident(
+                current_layout());
+            return;
+        }
+        const auto layout = current_layout();
+        request_artwork_row(selected_row_, layout, 0U, true);
+        if (adopt_selected_cover_if_resident(layout)) {
+            safe_invalidate_rect(layout.stage);
+        }
+    }
+
+    ArtworkPresentation resolve_artwork_for_row(
+        std::size_t row,
+        const Layout& layout,
+        std::uint8_t render_class) const noexcept {
+        const auto key =
+            artwork_key_for_row(row, layout, render_class);
+        const auto target_owner = stage_artwork_owner(key);
+        auto value = artwork_cache_.get(key);
+        if (value.is_valid()) {
+            return {
+                std::move(value),
+                target_owner,
+                gpu_artwork_revision(target_owner)};
+        }
+
+        if (render_class == 0U &&
+            splitter_artwork_fallback_active_) {
+            const auto fallback_key = artwork_key_for_row(
+                row, splitter_committed_layout_, render_class);
+            if (fallback_key != key) {
+                value = artwork_cache_.get(fallback_key);
+                if (value.is_valid()) {
+                    const auto fallback_owner =
+                        stage_artwork_owner(fallback_key);
+                    return {
+                        std::move(value),
+                        fallback_owner,
+                        gpu_artwork_revision(fallback_owner)};
+                }
+            }
+        }
+
+        const bool single_cover_target =
+            render_class == 0U && row == selected_row_ &&
+            configuration_.render_mode ==
+                lv::RenderMode::single_cover;
+        const auto decision = stage_artwork::plan(
+            target_owner,
+            target_owner,
+            false,
+            coherent_single_cover_owner_,
+            coherent_single_cover_available(),
+            single_cover_target);
+        if (decision.source ==
+                stage_artwork::DisplaySource::retained &&
+            decision.has_owner()) {
+            return {
+                coherent_single_cover_image_,
+                decision.presented_owner,
+                coherent_single_cover_revision_};
+        }
+        return {};
     }
 
     fb2k::imageRef artwork_for_row(
         std::size_t row,
         const Layout& layout,
-        std::uint8_t render_class) noexcept {
-        const auto key =
-            artwork_key_for_row(row, layout, render_class);
-        auto value = artwork_cache_.get(key);
-        if (value.is_valid()) {
-            artwork_cache_.touch(key);
-        }
-        return value;
+        std::uint8_t render_class) const noexcept {
+        return resolve_artwork_for_row(
+                   row, layout, render_class)
+            .image;
     }
 
     void recompute_selected_palette() noexcept {
@@ -4856,6 +5816,7 @@ private:
         palette_ = {};
         if (selected_row_ != lv::no_album && m_hWnd) {
             const auto layout = current_layout();
+            (void)adopt_selected_cover_if_resident(layout);
             const auto image =
                 artwork_cache_.get(
                     artwork_key_for_row(
@@ -4899,6 +5860,13 @@ private:
         const auto token = selected_token();
         if (token != 0U && key.album_token == token &&
             key.render_class == 0U) {
+            if (splitter_artwork_fallback_active_ &&
+                key == artwork_key_for_row(
+                           selected_row_,
+                           current_layout(),
+                           0U)) {
+                splitter_artwork_fallback_active_ = false;
+            }
             recompute_selected_palette();
             if (album_art_backdrop_selected()) {
                 queue_selected_album_art_backdrop(
@@ -4922,49 +5890,34 @@ private:
         safe_invalidate_visual_row(visual_row, current_layout());
     }
 
-    std::size_t offset_row(
-        std::size_t center,
-        int offset) const noexcept {
-        if (projection_count() == 0U || center >= projection_count()) {
-            return lv::no_album;
-        }
-        if (!configuration_.wrap_cover_navigation) {
-            if (offset < 0 &&
-                static_cast<std::size_t>(-offset) > center) {
-                return lv::no_album;
-            }
-            if (offset > 0 &&
-                static_cast<std::size_t>(offset) >=
-                    projection_count() - center) {
-                return lv::no_album;
-            }
-        }
-        return mode_state::move_index(
-            center,
-            projection_count(),
-            offset,
-            configuration_.wrap_cover_navigation);
-    }
-
     void draw_placeholder_cover(
         Gdiplus::Graphics& graphics,
         std::size_t row,
         const Gdiplus::RectF& bounds,
         float opacity_value) {
-        const auto base = palette_.valid
-                              ? palette_.primary
-                              : Gdiplus::Color(255, 44, 50, 61);
-        Gdiplus::LinearGradientBrush gradient(
-            Gdiplus::PointF(bounds.X, bounds.Y),
-            Gdiplus::PointF(
-                bounds.GetRight(), bounds.GetBottom()),
-            alpha(shade(base, -0.15f),
-                  static_cast<BYTE>(220.0f * opacity_value)),
-            alpha(shade(
-                      palette_.valid ? palette_.secondary : base,
-                      -0.52f),
-                  static_cast<BYTE>(245.0f * opacity_value)));
-        graphics.FillRectangle(&gradient, bounds);
+        const auto primary =
+            palette_.valid
+                ? palette_.primary
+                : Gdiplus::Color(255, 44, 50, 61);
+        const auto secondary =
+            palette_.valid ? palette_.secondary : primary;
+        const auto opacity =
+            std::clamp(opacity_value, 0.0F, 1.0F);
+        const auto color = alpha(
+            blend(
+                shade(primary, -0.22F),
+                shade(secondary, -0.48F),
+                0.56F),
+            static_cast<BYTE>(
+                std::lround(240.0F * opacity)));
+        if (auto* frame =
+                cpu_artwork_frame_resources_.get()) {
+            frame->fill_rectangle_cached(
+                graphics, bounds, color);
+        } else {
+            Gdiplus::SolidBrush brush(color);
+            graphics.FillRectangle(&brush, bounds);
+        }
         (void)row;
     }
 
@@ -4976,24 +5929,23 @@ private:
         float opacity_value,
         bool selected,
         std::uint8_t render_class = 0U) {
-        if (row == lv::no_album || bounds.Width <= 1.0f ||
-            bounds.Height <= 1.0f) {
-            return;
-        }
-        const float scale = dpi_scale(m_hWnd);
-        const auto metrics = frame_style::metrics(
-            bounds.Width, bounds.Height, scale);
-        if (!metrics.valid()) {
+        if (row == lv::no_album || bounds.Width <= 1.0F ||
+            bounds.Height <= 1.0F) {
             return;
         }
         const float opacity =
             std::clamp(opacity_value, 0.0F, 1.0F);
-        const auto alpha_for = [opacity](float value) noexcept {
-            return static_cast<BYTE>(std::clamp(
-                static_cast<int>(std::lround(value * opacity)),
-                0,
-                255));
-        };
+        const auto frame_plan = frame_style::resolve(
+            bounds.Width,
+            bounds.Height,
+            dpi_scale(m_hWnd),
+            configuration_.artwork_border_weight,
+            configuration_.artwork_shadow_depth,
+            configuration_.artwork_border_tone);
+        if (!frame_plan.valid()) {
+            return;
+        }
+        const auto& metrics = frame_plan.geometry;
         const auto primary =
             palette_.valid
                 ? palette_.primary
@@ -5006,151 +5958,152 @@ private:
             palette_.valid
                 ? palette_.accent
                 : Gdiplus::Color(255, 215, 222, 232);
+        const auto border_tone = artwork_frame_tone(
+            frame_plan.border_tone,
+            selected,
+            primary,
+            accent);
         const auto dark = shade(
             blend(primary, secondary, 0.62F), -0.52F);
+        const auto surround = [&bounds](
+                                  float spread,
+                                  float offset_y) noexcept {
+            return Gdiplus::RectF(
+                bounds.X - spread,
+                bounds.Y - spread + offset_y,
+                bounds.Width + spread * 2.0F,
+                bounds.Height + spread * 2.0F);
+        };
+
         auto* const frame = cpu_artwork_frame_resources_.get();
-        const Gdiplus::RectF shadow_bounds(
-            bounds.X + metrics.shadow_offset,
-            bounds.Y + metrics.shadow_offset,
-            bounds.Width,
-            bounds.Height);
         if (frame) {
-            frame->stroke_round_cached(
-                graphics,
-                shadow_bounds,
-                metrics.corner_radius,
-                frame->shadow,
-                Gdiplus::Color(alpha_for(104.0F), 0, 0, 0),
-                metrics.shadow_width);
+            if (frame_plan.draw_ambient_shadow) {
+                const auto ambient = surround(
+                    metrics.ambient_spread,
+                    metrics.ambient_offset_y);
+                frame->fill_round_cached(
+                    graphics,
+                    ambient,
+                    metrics.corner_radius +
+                        metrics.ambient_spread,
+                    Gdiplus::Color(
+                        scaled_alpha(
+                            frame_plan.ambient_alpha,
+                            opacity),
+                        0,
+                        0,
+                        0));
+            }
+            if (frame_plan.draw_contact_shadow) {
+                const auto contact = surround(
+                    metrics.contact_spread,
+                    metrics.contact_offset_y);
+                frame->fill_round_cached(
+                    graphics,
+                    contact,
+                    metrics.corner_radius +
+                        metrics.contact_spread,
+                    Gdiplus::Color(
+                        scaled_alpha(
+                            frame_plan.contact_alpha,
+                            opacity),
+                        0,
+                        0,
+                        0));
+            }
+            if (selected &&
+                frame_plan.draw_selection_halo) {
+                const auto halo_bounds = surround(
+                    metrics.selection_halo_spread, 0.0F);
+                frame->stroke_round_cached(
+                    graphics,
+                    halo_bounds,
+                    metrics.corner_radius +
+                        metrics.selection_halo_spread,
+                    frame->halo,
+                    alpha(
+                        border_tone,
+                        scaled_alpha(
+                            frame_plan.selection_halo_alpha,
+                            opacity)),
+                    metrics.selection_halo_width);
+            }
             frame->fill_round_cached(
                 graphics,
                 bounds,
                 metrics.corner_radius,
-                alpha(dark, alpha_for(248.0F)));
+                alpha(dark, scaled_alpha(248U, opacity)));
         } else {
             fill_round(
                 graphics,
                 bounds,
                 metrics.corner_radius,
-                alpha(dark, alpha_for(248.0F)));
+                alpha(dark, scaled_alpha(248U, opacity)));
         }
 
-        const auto image =
-            artwork_for_row(row, layout, render_class);
         const Gdiplus::RectF image_bounds(
             bounds.X + metrics.image_inset,
             bounds.Y + metrics.image_inset,
             std::max(
-                0.0f,
+                0.0F,
                 bounds.Width - metrics.image_inset * 2.0F),
             std::max(
-                0.0f,
+                0.0F,
                 bounds.Height - metrics.image_inset * 2.0F));
+        const auto image =
+            artwork_for_row(row, layout, render_class);
         if (image.is_valid()) {
             draw_image_contained(
                 graphics,
                 static_cast<Gdiplus::Image*>(image->getNative()),
                 image_bounds,
-                opacity_value);
+                opacity);
         } else {
             draw_placeholder_cover(
-                graphics, row, image_bounds, opacity_value);
+                graphics, row, image_bounds, opacity);
         }
-        if (!frame) {
-            return;
+        if (frame && frame_plan.draw_edge) {
+            frame->stroke_round_cached(
+                graphics,
+                bounds,
+                metrics.corner_radius,
+                frame->edge,
+                alpha(
+                    border_tone,
+                    scaled_alpha(
+                        selected
+                            ? frame_plan.selected_edge_alpha
+                            : frame_plan.unselected_edge_alpha,
+                        opacity)),
+                metrics.edge_width);
         }
-        frame->stroke_round_cached(
-            graphics,
-            bounds,
-            metrics.corner_radius,
-            frame->glow,
-            alpha(
-                accent,
-                alpha_for(selected ? 72.0F : 22.0F)),
-            metrics.glow_width);
-        frame->stroke_round_cached(
-            graphics,
-            bounds,
-            metrics.corner_radius,
-            frame->edge,
-            alpha(dark, alpha_for(232.0F)),
-            metrics.edge_width);
-        frame->stroke_round_cached(
-            graphics,
-            bounds,
-            metrics.corner_radius,
-            frame->highlight,
-            selected
-                ? alpha(accent, alpha_for(218.0F))
-                : Gdiplus::Color(
-                      alpha_for(58.0F), 255, 255, 255),
-            metrics.highlight_width);
-        if (!metrics.detailed) {
-            return;
-        }
-        frame->highlight.SetColor(alpha(
-            blend(
-                accent,
-                Gdiplus::Color(255, 255, 255, 255),
-                0.46F),
-            alpha_for(selected ? 176.0F : 88.0F)));
-        frame->highlight.SetWidth(metrics.highlight_width);
-        frame->depth.SetColor(alpha(
-            dark, alpha_for(selected ? 242.0F : 184.0F)));
-        frame->depth.SetWidth(metrics.highlight_width);
-        const float inset = metrics.line_inset;
-        graphics.DrawLine(
-            &frame->highlight,
-            bounds.X + inset,
-            bounds.Y + inset,
-            bounds.GetRight() - inset,
-            bounds.Y + inset);
-        graphics.DrawLine(
-            &frame->highlight,
-            bounds.X + inset,
-            bounds.Y + inset,
-            bounds.X + inset,
-            bounds.GetBottom() - inset);
-        graphics.DrawLine(
-            &frame->depth,
-            bounds.X + inset,
-            bounds.GetBottom() - inset,
-            bounds.GetRight() - inset,
-            bounds.GetBottom() - inset);
-        graphics.DrawLine(
-            &frame->depth,
-            bounds.GetRight() - inset,
-            bounds.Y + inset,
-            bounds.GetRight() - inset,
-            bounds.GetBottom() - inset);
     }
 
-    bool draw_album_art_backdrop_cpu(
+    static bool draw_image_aspect_fill_cpu(
         Gdiplus::Graphics& graphics,
-        const Gdiplus::RectF& bounds) const {
-        if (!album_art_backdrop_selected() ||
-            !album_art_backdrop_presentable() ||
+        const Gdiplus::Image* image,
+        const Gdiplus::RectF& bounds) noexcept {
+        if (!image ||
             bounds.Width <= 0.0F ||
             bounds.Height <= 0.0F) {
             return false;
         }
-        const float opacity = album_backdrop::opacity(
-            configuration_.album_art_opacity_percent);
-        if (opacity <= 0.0F) {
-            return true;
-        }
+        auto* const mutable_image =
+            const_cast<Gdiplus::Image*>(image);
         const float source_width = static_cast<float>(
-            album_art_backdrop_->GetWidth());
+            mutable_image->GetWidth());
         const float source_height = static_cast<float>(
-            album_art_backdrop_->GetHeight());
+            mutable_image->GetHeight());
         if (source_width <= 0.0F || source_height <= 0.0F) {
             return false;
         }
+
         float source_x = 0.0F;
         float source_y = 0.0F;
         float crop_width = source_width;
         float crop_height = source_height;
-        const float target_aspect = bounds.Width / bounds.Height;
+        const float target_aspect =
+            bounds.Width / bounds.Height;
         const float source_aspect = source_width / source_height;
         if (source_aspect > target_aspect) {
             crop_width = source_height * target_aspect;
@@ -5159,38 +6112,46 @@ private:
             crop_height = source_width / target_aspect;
             source_y = (source_height - crop_height) * 0.5F;
         }
-        Gdiplus::ColorMatrix matrix = {
-            1.0F, 0.0F, 0.0F, 0.0F, 0.0F,
-            0.0F, 1.0F, 0.0F, 0.0F, 0.0F,
-            0.0F, 0.0F, 1.0F, 0.0F, 0.0F,
-            0.0F, 0.0F, 0.0F, opacity, 0.0F,
-            0.0F, 0.0F, 0.0F, 0.0F, 1.0F};
-        Gdiplus::ImageAttributes attributes;
-        if (attributes.SetColorMatrix(
-                &matrix,
-                Gdiplus::ColorMatrixFlagsDefault,
-                Gdiplus::ColorAdjustTypeBitmap) != Gdiplus::Ok) {
-            return false;
-        }
+
         graphics.SetInterpolationMode(
             Gdiplus::InterpolationModeHighQualityBilinear);
         return graphics.DrawImage(
-                   album_art_backdrop_.get(),
+                   mutable_image,
                    bounds,
                    source_x,
                    source_y,
                    crop_width,
                    crop_height,
-                   Gdiplus::UnitPixel,
-                   &attributes) == Gdiplus::Ok;
+                   Gdiplus::UnitPixel) == Gdiplus::Ok;
+    }
+
+    bool draw_album_art_backdrop_cpu(
+        Gdiplus::Graphics& graphics,
+        const Gdiplus::RectF& bounds) const {
+        if (!album_art_backdrop_selected()) {
+            return false;
+        }
+        if (album_art_backdrop_direct_ready()) {
+            auto* exact = static_cast<Gdiplus::Image*>(
+                album_art_backdrop_direct_owner_->getNative());
+            return draw_image_aspect_fill_cpu(
+                graphics, exact, bounds);
+        }
+        if (!album_art_backdrop_presentable()) {
+            return false;
+        }
+        return draw_image_aspect_fill_cpu(
+            graphics,
+            album_art_backdrop_.get(),
+            bounds);
     }
 
     void draw_stage_background(
         Gdiplus::Graphics& graphics,
         const Layout& layout,
         bool include_custom_media = true) {
-        if (layout.stage.Width <= 0.0f ||
-            layout.stage.Height <= 0.0f) {
+        if (layout.stage.Width <= 0.0F ||
+            layout.stage.Height <= 0.0F) {
             return;
         }
         const auto primary =
@@ -5201,558 +6162,97 @@ private:
             palette_.valid
                 ? palette_.secondary
                 : Gdiplus::Color(255, 10, 12, 17);
-        const auto accent =
-            palette_.valid
-                ? palette_.accent
-                : Gdiplus::Color(255, 180, 190, 206);
-
         const auto media_plan = background_policy::compose(
             static_cast<std::int32_t>(
                 configuration_.background_source),
             background_media_.valid(),
             configuration_.background_tint_percent,
-            configuration_.background_scrim_percent);
+            configuration_.background_scrim_percent,
+            configuration_.glass_strength_percent);
+        const auto fill_stage = [&](Gdiplus::Color color) {
+            if (auto* frame =
+                    cpu_artwork_frame_resources_.get()) {
+                frame->fill_rectangle_cached(
+                    graphics, layout.stage, color);
+            } else {
+                Gdiplus::SolidBrush brush(color);
+                graphics.FillRectangle(&brush, layout.stage);
+            }
+        };
+
+        if (!media_plan.draw_custom_raster) {
+            fill_stage(
+                media_plan.draw_album_art &&
+                        album_art_backdrop_uniform_ready()
+                    ? palette_.mean
+                    : blend(
+                          shade(primary, -0.68F),
+                          shade(secondary, -0.78F),
+                          0.5F));
+        }
         if (media_plan.draw_custom_raster) {
             if (include_custom_media) {
-                // Clear only the stage. Graphics::Clear ignores the retained
-                // dirty-stage boundary and can wipe cached toolbar/row pixels.
-                Gdiplus::SolidBrush black(
-                    Gdiplus::Color(255, 0, 0, 0));
-                graphics.FillRectangle(&black, layout.stage);
                 background_media_.draw_aspect_fill(
                     graphics, layout.stage);
             }
-            if (media_plan.tint_alpha > 0U) {
-                Gdiplus::LinearGradientBrush tint(
-                    Gdiplus::PointF(
-                        layout.stage.X, layout.stage.Y),
-                    Gdiplus::PointF(
-                        layout.stage.GetRight(),
-                        layout.stage.GetBottom()),
-                    alpha(
-                        shade(primary, -0.42f),
-                        media_plan.tint_alpha),
-                    alpha(
-                        shade(secondary, -0.50f),
-                        media_plan.tint_alpha));
-                graphics.FillRectangle(&tint, layout.stage);
-            }
-            if (media_plan.scrim_alpha > 0U) {
-                Gdiplus::SolidBrush scrim(
-                    Gdiplus::Color(
-                        media_plan.scrim_alpha, 0, 0, 0));
-                graphics.FillRectangle(&scrim, layout.stage);
-            }
-            Gdiplus::GraphicsPath custom_vignette_path;
-            custom_vignette_path.AddRectangle(layout.stage);
-            Gdiplus::PathGradientBrush custom_vignette(
-                &custom_vignette_path);
-            custom_vignette.SetCenterPoint(Gdiplus::PointF(
-                layout.stage.X + layout.stage.Width * 0.50f,
-                layout.stage.Y + layout.stage.Height * 0.42f));
-            custom_vignette.SetCenterColor(
-                Gdiplus::Color(0, 0, 0, 0));
-            std::array<Gdiplus::Color, 4> edges{
-                Gdiplus::Color(
-                    media_plan.vignette_alpha, 0, 0, 0),
-                Gdiplus::Color(
-                    media_plan.vignette_alpha, 0, 0, 0),
-                Gdiplus::Color(
-                    media_plan.vignette_alpha, 0, 0, 0),
-                Gdiplus::Color(
-                    media_plan.vignette_alpha, 0, 0, 0)};
-            INT edge_count = static_cast<INT>(edges.size());
-            custom_vignette.SetSurroundColors(
-                edges.data(), &edge_count);
-            custom_vignette.SetFocusScales(0.72f, 0.68f);
-            graphics.FillPath(
-                &custom_vignette, &custom_vignette_path);
-            Gdiplus::Pen divider(alpha(accent, 90), 1.0f);
-            graphics.DrawLine(
-                &divider,
-                layout.stage.X,
-                layout.stage.GetBottom() - 1.0f,
-                layout.stage.GetRight(),
-                layout.stage.GetBottom() - 1.0f);
-            return;
+        } else if (media_plan.draw_album_art) {
+            (void)draw_album_art_backdrop_cpu(
+                graphics, layout.stage);
         }
 
-        // The base is diagonal and deliberately dark. Every subsequent layer
-        // is translucent and album-derived; no image is sampled or decoded
-        // in paint, and the existing back buffer keeps the result flicker-free.
-        Gdiplus::LinearGradientBrush base(
-            Gdiplus::PointF(
-                layout.stage.X, layout.stage.Y),
-            Gdiplus::PointF(
-                layout.stage.GetRight(),
-                layout.stage.GetBottom()),
-            shade(primary, -0.67f),
-            shade(secondary, -0.76f));
-        graphics.FillRectangle(&base, layout.stage);
-
-        Gdiplus::GraphicsPath glow_path;
-        glow_path.AddEllipse(layout.stage);
-        Gdiplus::PathGradientBrush glow(&glow_path);
-        glow.SetCenterPoint(
-            Gdiplus::PointF(
-                layout.stage.X + layout.stage.Width * 0.30f,
-                layout.stage.Y + layout.stage.Height * 0.18f));
-        glow.SetCenterColor(alpha(
-            blend(primary, accent, 0.28f), 70));
-        Gdiplus::Color glow_edge =
-            alpha(shade(secondary, -0.30f), 0);
-        INT glow_edge_count = 1;
-        glow.SetSurroundColors(
-            &glow_edge, &glow_edge_count);
-        glow.SetFocusScales(0.24f, 0.20f);
-        graphics.FillPath(&glow, &glow_path);
-
-        Gdiplus::LinearGradientBrush satin(
-            Gdiplus::PointF(
-                layout.stage.X,
-                layout.stage.Y +
-                    layout.stage.Height * 0.12f),
-            Gdiplus::PointF(
-                layout.stage.GetRight(),
-                layout.stage.Y +
-                    layout.stage.Height * 0.68f),
-            alpha(blend(primary, accent, 0.18f), 22),
-            alpha(blend(secondary, primary, 0.24f), 0));
-        graphics.FillRectangle(&satin, layout.stage);
-
-        // A fixed small line count suggests brushed material without a
-        // resolution-dependent loop or temporal noise.
-        constexpr int material_lines = 9;
-        Gdiplus::Pen material_pen(
-            alpha(blend(primary, accent, 0.22f), 8),
-            1.0f);
-        for (int line = 1; line <= material_lines; ++line) {
-            const float fraction =
-                static_cast<float>(line) /
-                static_cast<float>(material_lines + 1);
-            const float y =
-                layout.stage.Y + layout.stage.Height * fraction;
-            graphics.DrawLine(
-                &material_pen,
-                layout.stage.X,
-                y,
-                layout.stage.GetRight(),
-                y - layout.stage.Height * 0.055f);
+        if (media_plan.tint_alpha > 0U) {
+            fill_stage(alpha(
+                blend(
+                    shade(primary, -0.18F),
+                    shade(secondary, -0.28F),
+                    0.42F),
+                media_plan.tint_alpha));
         }
-
-        // The legacy derived material above remains the authoritative
-        // fallback. The optional prepared cover enters only here, after the
-        // fixed material and before its existing vignette/chrome.
-        (void)draw_album_art_backdrop_cpu(
-            graphics, layout.stage);
-
-        Gdiplus::GraphicsPath vignette_path;
-        vignette_path.AddRectangle(layout.stage);
-        Gdiplus::PathGradientBrush vignette(&vignette_path);
-        vignette.SetCenterPoint(
-            Gdiplus::PointF(
-                layout.stage.X + layout.stage.Width * 0.50f,
-                layout.stage.Y + layout.stage.Height * 0.42f));
-        vignette.SetCenterColor(Gdiplus::Color(0, 0, 0, 0));
-        std::array<Gdiplus::Color, 4> vignette_edges{
-            Gdiplus::Color(72, 0, 0, 0),
-            Gdiplus::Color(72, 0, 0, 0),
-            Gdiplus::Color(72, 0, 0, 0),
-            Gdiplus::Color(72, 0, 0, 0)};
-        INT vignette_edge_count =
-            static_cast<INT>(vignette_edges.size());
-        vignette.SetSurroundColors(
-            vignette_edges.data(), &vignette_edge_count);
-        vignette.SetFocusScales(0.72f, 0.68f);
-        graphics.FillPath(&vignette, &vignette_path);
-
-        Gdiplus::Pen divider(
-            alpha(
-                accent,
-                74),
-            1.0f);
-        graphics.DrawLine(
-            &divider,
-            layout.stage.X,
-            layout.stage.GetBottom() - 1.0f,
-            layout.stage.GetRight(),
-            layout.stage.GetBottom() - 1.0f);
+        if (media_plan.scrim_alpha > 0U) {
+            fill_stage(Gdiplus::Color(
+                media_plan.scrim_alpha, 0, 0, 0));
+        }
+        if (media_plan.glass_alpha > 0U) {
+            fill_stage(alpha(
+                blend(
+                    Gdiplus::Color(255, 244, 248, 252),
+                    primary,
+                    0.12F),
+                media_plan.glass_alpha));
+        }
     }
 
     void draw_single_cover(
         Gdiplus::Graphics& graphics,
         const Layout& layout) {
-        const float scale = dpi_scale(m_hWnd);
-        const float size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::single_cover,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        const Gdiplus::RectF cover(
-            layout.stage.X +
-                (layout.stage.Width - size) * 0.5f,
-            visual_style::artwork_content_y(
-                lv::RenderMode::single_cover,
-                layout.stage.Y,
-                layout.stage.Height,
-                size,
-                dpi_percent(m_hWnd)),
-            size,
-            size);
         draw_cover(
             graphics,
             selected_row_,
             layout,
-            cover,
-            1.0f,
+            single_cover_bounds(layout),
+            1.0F,
             true);
-    }
-
-    void draw_cover_flow(
-        Gdiplus::Graphics& graphics,
-        const Layout& layout) {
-        const float scale = dpi_scale(m_hWnd);
-        const float available_height =
-            std::max(0.0f, layout.stage.Height);
-        const float center_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::cover_flow,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        const float spacing =
-            std::max(34.0f * scale, center_size * 0.56f);
-        const float center_x =
-            layout.stage.X + layout.stage.Width * 0.5f;
-        const float content_y =
-            visual_style::artwork_content_y(
-                lv::RenderMode::cover_flow,
-                layout.stage.Y,
-                available_height,
-                center_size,
-                dpi_percent(m_hWnd));
-        const float progress = std::clamp(
-            render_state_.transition_progress, 0.0f, 1.0f);
-        const float eased =
-            progress * progress * (3.0f - 2.0f * progress);
-        const float direction =
-            render_state_.direction ==
-                    mode_state::NavigationDirection::next
-                ? 1.0f
-                : (render_state_.direction ==
-                           mode_state::NavigationDirection::previous
-                       ? -1.0f
-                       : 0.0f);
-        const float transition_offset =
-            direction * (1.0f - eased);
-        constexpr std::array<int, 7> paint_order{
-            -3, 3, -2, 2, -1, 1, 0};
-        for (const int offset : paint_order) {
-            const auto row = offset_row(selected_row_, offset);
-            if (row == lv::no_album) {
-                continue;
-            }
-            const float position =
-                static_cast<float>(offset) + transition_offset;
-            const float distance = std::abs(position);
-            const float size =
-                center_size *
-                std::max(0.42f, 1.0f - distance * 0.15f);
-            const Gdiplus::RectF bounds(
-                center_x + position * spacing - size * 0.5f,
-                content_y +
-                    distance * 7.0f * scale,
-                size,
-                size);
-            const float opacity_value =
-                std::max(0.32f, 1.0f - distance * 0.19f);
-            draw_cover(
-                graphics,
-                row,
-                layout,
-                bounds,
-                opacity_value,
-                row == selected_row_);
-        }
-    }
-
-    void draw_binder_page(
-        Gdiplus::Graphics& graphics,
-        const Layout& layout,
-        std::size_t page_start,
-        float x_offset,
-        float opacity_value) {
-        const float scale = dpi_scale(m_hWnd);
-        const float page_height =
-            std::max(0.0f, layout.stage.Height - 18.0f * scale);
-        const float page_width =
-            std::min(
-                layout.stage.Width - 34.0f * scale,
-                page_height * 1.42f);
-        const Gdiplus::RectF page(
-            layout.stage.X +
-                (layout.stage.Width - page_width) * 0.5f +
-                x_offset,
-            visual_style::artwork_content_y(
-                lv::RenderMode::binder_flip,
-                layout.stage.Y,
-                layout.stage.Height,
-                page_height,
-                dpi_percent(m_hWnd)),
-            page_width,
-            page_height);
-        fill_round(
-            graphics,
-            page,
-            10.0f * scale,
-            Gdiplus::Color(
-                static_cast<BYTE>(220.0f * opacity_value),
-                19,
-                22,
-                28));
-        stroke_round(
-            graphics,
-            page,
-            10.0f * scale,
-            Gdiplus::Color(
-                static_cast<BYTE>(85.0f * opacity_value),
-                255,
-                255,
-                255),
-            1.0f * scale);
-
-        const float gutter = 12.0f * scale;
-        const float cover_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::binder_flip,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        for (std::size_t item = 0; item < 4U; ++item) {
-            const auto row = page_start + item;
-            if (row >= projection_count()) {
-                continue;
-            }
-            const float column =
-                static_cast<float>(item % 2U);
-            const float line =
-                static_cast<float>(item / 2U);
-            const Gdiplus::RectF pocket(
-                page.X + gutter +
-                    column * (cover_size + gutter),
-                page.Y + gutter +
-                    line * (cover_size + gutter),
-                cover_size,
-                cover_size);
-            fill_round(
-                graphics,
-                pocket,
-                3.0f * scale,
-                Gdiplus::Color(
-                    static_cast<BYTE>(38.0f * opacity_value),
-                    255,
-                    255,
-                    255));
-            draw_cover(
-                graphics,
-                row,
-                layout,
-                pocket,
-                opacity_value,
-                row == selected_row_);
-        }
-        Gdiplus::Pen seam(
-            Gdiplus::Color(
-                static_cast<BYTE>(75.0f * opacity_value),
-                255,
-                255,
-                255),
-            1.0f * scale);
-        graphics.DrawLine(
-            &seam,
-            page.X + page.Width * 0.5f,
-            page.Y + 6.0f * scale,
-            page.X + page.Width * 0.5f,
-            page.GetBottom() - 6.0f * scale);
-    }
-
-    void draw_binder(
-        Gdiplus::Graphics& graphics,
-        const Layout& layout) {
-        const auto current_page =
-            selected_row_ == lv::no_album
-                ? 0U
-                : (selected_row_ / 4U) * 4U;
-        if (!render_state_.transitioning) {
-            draw_binder_page(
-                graphics, layout, current_page, 0.0f, 1.0f);
-            return;
-        }
-        const auto previous_page =
-            render_state_.transition_from == lv::no_album
-                ? current_page
-                : (render_state_.transition_from / 4U) * 4U;
-        if (previous_page == current_page) {
-            draw_binder_page(
-                graphics, layout, current_page, 0.0f, 1.0f);
-            return;
-        }
-        const float progress = std::clamp(
-            render_state_.transition_progress, 0.0f, 1.0f);
-        const float eased =
-            progress * progress * (3.0f - 2.0f * progress);
-        const float direction =
-            current_page > previous_page ? 1.0f : -1.0f;
-        draw_binder_page(
-            graphics,
-            layout,
-            previous_page,
-            -direction * eased * layout.stage.Width,
-            1.0f - eased * 0.45f);
-        draw_binder_page(
-            graphics,
-            layout,
-            current_page,
-            direction * (1.0f - eased) * layout.stage.Width,
-            0.55f + eased * 0.45f);
-    }
-
-    void draw_shelf(
-        Gdiplus::Graphics& graphics,
-        const Layout& layout) {
-        const float scale = dpi_scale(m_hWnd);
-        const float cover_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::shelf,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        const float spacing = cover_size * 0.58f;
-        const float center_x =
-            layout.stage.X + layout.stage.Width * 0.5f;
-        const float shelf_y =
-            visual_style::artwork_content_y(
-                lv::RenderMode::shelf,
-                layout.stage.Y,
-                layout.stage.Height,
-                cover_size,
-                dpi_percent(m_hWnd)) +
-            cover_size;
-        Gdiplus::Pen shelf_line(
-            alpha(
-                palette_.valid ? palette_.accent
-                               : Gdiplus::Color(255, 210, 217, 229),
-                92),
-            3.0f * scale);
-        graphics.DrawLine(
-            &shelf_line,
-            layout.stage.X + 14.0f * scale,
-            shelf_y,
-            layout.stage.GetRight() - 14.0f * scale,
-            shelf_y);
-
-        constexpr std::array<int, 9> paint_order{
-            -4, 4, -3, 3, -2, 2, -1, 1, 0};
-        const float progress = render_state_.transition_progress;
-        const float direction =
-            render_state_.direction ==
-                    mode_state::NavigationDirection::next
-                ? 1.0f
-                : (render_state_.direction ==
-                           mode_state::NavigationDirection::previous
-                       ? -1.0f
-                       : 0.0f);
-        const float transition =
-            direction * (1.0f - progress);
-        for (const int offset : paint_order) {
-            const auto row = offset_row(selected_row_, offset);
-            if (row == lv::no_album) {
-                continue;
-            }
-            const float position =
-                static_cast<float>(offset) + transition;
-            const float distance = std::abs(position);
-            const float size =
-                cover_size *
-                std::max(0.62f, 1.0f - distance * 0.07f);
-            const Gdiplus::RectF bounds(
-                center_x + position * spacing - size * 0.5f,
-                shelf_y - size,
-                size,
-                size);
-            draw_cover(
-                graphics,
-                row,
-                layout,
-                bounds,
-                std::max(0.38f, 1.0f - distance * 0.12f),
-                row == selected_row_);
-        }
     }
 
     void draw_mosaic(
         Gdiplus::Graphics& graphics,
         const Layout& layout) {
-        const float scale = dpi_scale(m_hWnd);
-        const Gdiplus::RectF area(
-            layout.stage.X + 10.0f * scale,
-            visual_style::artwork_content_y(
-                lv::RenderMode::mosaic_wall,
-                layout.stage.Y,
-                layout.stage.Height,
-                std::max(
-                    0.0f,
-                    layout.stage.Height - 16.0f * scale),
-                dpi_percent(m_hWnd)),
-            std::max(
-                0.0f,
-                layout.stage.Width - 20.0f * scale),
-            std::max(
-                0.0f,
-                layout.stage.Height - 16.0f * scale));
-        const auto metrics = artwork_size::stage_metrics(
-            lv::RenderMode::mosaic_wall,
-            layout.stage.Width,
-            layout.stage.Height,
-            scale);
-        const int columns =
-            static_cast<int>(metrics.columns);
-        const int lines = static_cast<int>(metrics.rows);
-        const float gap = 6.0f * scale;
-        const float cell =
-            static_cast<float>(metrics.cover_extent_px);
-        const std::size_t count =
-            static_cast<std::size_t>(columns * lines);
-        const std::size_t half = count / 2U;
-        const std::size_t start =
-            selected_row_ > half ? selected_row_ - half : 0U;
-        for (std::size_t item = 0; item < count; ++item) {
-            const auto row = start + item;
-            if (row >= projection_count()) {
-                break;
+        const auto plan = mosaic_plan(layout);
+        for (std::size_t paint_index = 0U;
+             paint_index < plan.visible_count();
+             ++paint_index) {
+            const auto row = plan.paint_row_at(paint_index);
+            if (row == lv::no_album) {
+                continue;
             }
-            const int column =
-                static_cast<int>(item %
-                                 static_cast<std::size_t>(columns));
-            const int line =
-                static_cast<int>(item /
-                                 static_cast<std::size_t>(columns));
-            const Gdiplus::RectF bounds(
-                area.X + column * (cell + gap),
-                area.Y + line * (cell + gap),
-                cell,
-                cell);
+            const auto cell = plan.bounds_for_row(row);
             draw_cover(
                 graphics,
                 row,
                 layout,
-                bounds,
-                row == selected_row_ ? 1.0f : 0.72f,
+                Gdiplus::RectF(
+                    cell.x, cell.y, cell.width, cell.height),
+                row == selected_row_ ? 1.0F : 0.82F,
                 row == selected_row_);
         }
     }
@@ -5769,38 +6269,14 @@ private:
         }
         draw_stage_background(
             graphics, layout, include_custom_media);
-        switch (configuration_.render_mode) {
-        case lv::RenderMode::single_cover:
-            draw_single_cover(graphics, layout);
-            break;
-        case lv::RenderMode::binder_flip:
-            draw_binder(graphics, layout);
-            break;
-        case lv::RenderMode::cover_flow:
-            draw_cover_flow(graphics, layout);
-            break;
-        case lv::RenderMode::shelf:
-            draw_shelf(graphics, layout);
-            break;
-        case lv::RenderMode::mosaic_wall:
+        if (configuration_.render_mode ==
+                lv::RenderMode::mosaic_wall) {
             draw_mosaic(graphics, layout);
-            break;
+        } else {
+            draw_single_cover(graphics, layout);
         }
     }
 
-    struct Columns {
-        float left = 0.0f;
-        float thumbnail_x = 0.0f;
-        float thumbnail_width = 0.0f;
-        float artist_x = 0.0f;
-        float artist_width = 0.0f;
-        float album_x = 0.0f;
-        float album_width = 0.0f;
-        float year_x = 0.0f;
-        float year_width = 0.0f;
-        float tracks_x = 0.0f;
-        float tracks_width = 0.0f;
-    };
 
     Columns calculate_columns(const Layout& layout) const noexcept {
         Columns columns;
@@ -5910,6 +6386,69 @@ private:
         }
     }
 
+    void draw_column_separators(
+        Gdiplus::Graphics& graphics,
+        const Layout& layout) {
+        const auto bands =
+            layout_policy::table_column_bands(layout.policy);
+        const auto visibility =
+            layout_policy::table_column_visibility(layout.policy);
+        const float scale = dpi_scale(m_hWnd);
+        std::size_t previous =
+            table_interaction::column_count;
+        for (std::size_t index = 0U;
+             index < table_interaction::column_count;
+             ++index) {
+            if (!visibility.values[index]) {
+                continue;
+            }
+            if (previous != table_interaction::column_count) {
+                const int left_right =
+                    bands[previous].x +
+                    std::max(0, bands[previous].width);
+                const int boundary =
+                    left_right +
+                    (bands[index].x - left_right) / 2;
+                const auto left = layout_policy::layout_column(
+                    static_cast<table_interaction::Column>(
+                        previous));
+                const auto right = layout_policy::layout_column(
+                    static_cast<table_interaction::Column>(index));
+                const bool dragging =
+                    column_dragging_ &&
+                    column_drag_left_ == left &&
+                    column_drag_right_ == right;
+                const bool hovered =
+                    column_separator_hover_.hit &&
+                    column_separator_hover_.left == left &&
+                    column_separator_hover_.right == right;
+                const auto color =
+                    dragging || hovered
+                        ? alpha(
+                              palette_.valid
+                                  ? palette_.accent
+                                  : Gdiplus::Color(
+                                        255, 218, 225, 236),
+                              dragging ? 210 : 142)
+                        : Gdiplus::Color(
+                              34, 255, 255, 255);
+                Gdiplus::Pen separator(
+                    color,
+                    dragging
+                        ? 2.0F * scale
+                        : hovered ? 1.5F * scale : 1.0F);
+                graphics.DrawLine(
+                    &separator,
+                    static_cast<float>(boundary),
+                    layout.column_header.Y + 5.0F * scale,
+                    static_cast<float>(boundary),
+                    layout.column_header.GetBottom() -
+                        5.0F * scale);
+            }
+            previous = index;
+        }
+    }
+
     void draw_column_header(
         Gdiplus::Graphics& graphics,
         const Layout& layout,
@@ -5956,7 +6495,9 @@ private:
         }
         draw_text(
             graphics,
-            L"ALBUM",
+            library_refresh_unavailable_
+                ? L"LIBRARY REFRESH UNAVAILABLE"
+                : L"ALBUM",
             Gdiplus::RectF(
                 columns.album_x,
                 layout.column_header.Y,
@@ -6003,6 +6544,7 @@ private:
                 false,
                 true);
         }
+        draw_column_separators(graphics, layout);
         Gdiplus::Pen line(
             Gdiplus::Color(54, 255, 255, 255),
             1.0f);
@@ -6012,6 +6554,56 @@ private:
             layout.column_header.GetBottom() - 1.0f,
             layout.column_header.GetRight(),
             layout.column_header.GetBottom() - 1.0f);
+    }
+
+    void draw_title_with_marquee(
+        Gdiplus::Graphics& graphics,
+        std::wstring_view title,
+        const Gdiplus::RectF& cell,
+        float font_size,
+        Gdiplus::Color color,
+        std::size_t visual_row,
+        std::uint64_t stable_album_token,
+        table_interaction::MarqueeItem item,
+        std::size_t track_index =
+            table_interaction::no_row) {
+        if (!marquee_animates_row(
+                visual_row, stable_album_token,
+                item, track_index)) {
+            draw_text(
+                graphics,
+                title,
+                cell,
+                font_size,
+                color,
+                Gdiplus::FontStyleRegular,
+                Gdiplus::StringAlignmentNear,
+                Gdiplus::StringAlignmentCenter,
+                false,
+                true);
+            return;
+        }
+        const auto saved = graphics.Save();
+        graphics.SetClip(
+            cell, Gdiplus::CombineModeIntersect);
+        const float safety =
+            4.0F * dpi_scale(m_hWnd);
+        draw_text(
+            graphics,
+            title,
+            Gdiplus::RectF(
+                cell.X - marquee_plan_.offset_px,
+                cell.Y,
+                marquee_text_extent_px(cell.Width) + safety,
+                cell.Height),
+            font_size,
+            color,
+            Gdiplus::FontStyleRegular,
+            Gdiplus::StringAlignmentNear,
+            Gdiplus::StringAlignmentCenter,
+            false,
+            true);
+        graphics.Restore(saved);
     }
 
     void draw_rows(
@@ -6040,13 +6632,7 @@ private:
             layout.rows,
             Gdiplus::CombineModeIntersect);
         const auto rows_visible = visible_rows(layout);
-        const auto window =
-            lv::virtualization_policy::calculate(
-                display_rows,
-                first_visible_row_,
-                rows_visible,
-                static_cast<std::size_t>(
-                    configuration_.overscan_rows));
+        const auto window = table_row_window(layout);
         const float scale = dpi_scale(m_hWnd);
         const auto playing_row =
             projection_row_for_runtime(playing_runtime_index_);
@@ -6159,12 +6745,9 @@ private:
 
                 const float number_x =
                     row_bounds.X + 20.0f * scale;
-                const float title_x =
-                    std::max(
-                        number_x + 30.0f * scale,
-                        layout.show_artist
-                            ? columns.artist_x
-                            : columns.album_x);
+                const auto title_cell =
+                    track_title_cell(layout, columns, row_bounds);
+                const float title_x = title_cell.X;
                 const float duration_width = 58.0f * scale;
                 const float duration_x =
                     row_bounds.GetRight() -
@@ -6202,30 +6785,22 @@ private:
                     Gdiplus::StringAlignmentCenter,
                     false,
                     false);
-                draw_text(
+                draw_title_with_marquee(
                     graphics,
                     track.title.empty()
                         ? L"Unknown title"
                         : track.title,
-                    Gdiplus::RectF(
-                        title_x,
-                        row_bounds.Y,
-                        std::max(
-                            0.0f,
-                            duration_x - title_x -
-                                12.0f * scale),
-                        row_bounds.Height),
+                    title_cell,
                     visual_style::row_font_size_dip * scale,
                     focused
                         ? Gdiplus::Color(
                               255, 251, 252, 254)
                         : style_color(
                               visual_style::row_primary),
-                    Gdiplus::FontStyleRegular,
-                    Gdiplus::StringAlignmentNear,
-                    Gdiplus::StringAlignmentCenter,
-                    false,
-                    true);
+                    visual_row,
+                    album->stable_id,
+                    table_interaction::MarqueeItem::track,
+                    mapped.track);
                 wchar_t duration_text[32]{};
                 draw_text(
                     graphics,
@@ -6403,7 +6978,7 @@ private:
                     false,
                     true);
             }
-            draw_text(
+            draw_title_with_marquee(
                 graphics,
                 album->album,
                 Gdiplus::RectF(
@@ -6413,11 +6988,9 @@ private:
                     text_h),
                 visual_style::row_font_size_dip * scale,
                 main_color,
-                Gdiplus::FontStyleRegular,
-                Gdiplus::StringAlignmentNear,
-                Gdiplus::StringAlignmentCenter,
-                false,
-                true);
+                visual_row,
+                album->stable_id,
+                table_interaction::MarqueeItem::album);
             if (layout.show_year) {
                 draw_text(
                     graphics,
@@ -6513,6 +7086,89 @@ private:
         graphics.Restore(save);
     }
 
+    Gdiplus::RectF splitter_grip_bounds(
+        const Layout& layout) const noexcept {
+        const auto grip =
+            layout_policy::splitter_grip_rect(layout.policy);
+        return {
+            static_cast<float>(grip.x),
+            static_cast<float>(grip.y),
+            static_cast<float>(grip.width),
+            static_cast<float>(grip.height)};
+    }
+
+
+    Gdiplus::Color splitter_grip_color(
+        bool dragging,
+        bool hovered) const noexcept {
+        const auto accent =
+            palette_.valid
+                ? palette_.accent
+                : Gdiplus::Color(255, 215, 222, 232);
+        return dragging
+                   ? alpha(accent, 232)
+                   : hovered
+                         ? alpha(accent, 184)
+                         : Gdiplus::Color(92, 222, 227, 236);
+    }
+
+    void draw_splitter_grip_shape(
+        Gdiplus::Graphics& graphics,
+        const Gdiplus::RectF& bounds,
+        bool dragging,
+        bool hovered) {
+        if (bounds.Width <= 0.0F || bounds.Height <= 0.0F) {
+            return;
+        }
+        const auto color =
+            splitter_grip_color(dragging, hovered);
+        if (auto* frame =
+                cpu_artwork_frame_resources_.get()) {
+            frame->fill_round_cached(
+                graphics,
+                bounds,
+                bounds.Height * 0.5F,
+                color);
+        } else {
+            fill_round(
+                graphics,
+                bounds,
+                bounds.Height * 0.5F,
+                color);
+        }
+    }
+
+    void draw_splitter_grips(
+        Gdiplus::Graphics& graphics,
+        const Layout& layout) {
+        draw_splitter_grip_shape(
+            graphics,
+            splitter_grip_bounds(layout),
+            splitter_dragging_,
+            splitter_hovered_);
+    }
+
+    bool gpu_draw_splitter_grip_shape(
+        const Gdiplus::RectF& bounds,
+        bool dragging,
+        bool hovered) noexcept {
+        if (bounds.Width <= 0.0F || bounds.Height <= 0.0F) {
+            return true;
+        }
+        return gpu_scene_resources_.fill_rounded_rectangle(
+            d2d_rect(bounds),
+            bounds.Height * 0.5F,
+            d2d_color(splitter_grip_color(dragging, hovered)));
+    }
+
+    bool gpu_draw_splitter_grips(
+        const Layout& layout) noexcept {
+        return gpu_draw_splitter_grip_shape(
+            splitter_grip_bounds(layout),
+            splitter_dragging_,
+            splitter_hovered_);
+    }
+
     void render_scene(
         Gdiplus::Graphics& graphics,
         const Layout& layout,
@@ -6524,7 +7180,7 @@ private:
             paint_rect(layout.column_header),
             paint_rect(layout.rows),
             layout.row_height,
-            visible_rows(layout));
+            painted_rows(layout));
         if (plan.dirty_pixels == 0U) {
             return;
         }
@@ -6532,10 +7188,12 @@ private:
         const auto saved = graphics.Save();
         graphics.SetClip(
             dirty_bounds, Gdiplus::CombineModeReplace);
-        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetSmoothingMode(
+            Gdiplus::SmoothingModeAntiAlias);
         graphics.SetInterpolationMode(
             Gdiplus::InterpolationModeHighQualityBicubic);
-        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+        graphics.SetPixelOffsetMode(
+            Gdiplus::PixelOffsetModeHighQuality);
         graphics.SetTextRenderingHint(
             Gdiplus::TextRenderingHintClearTypeGridFit);
         Gdiplus::SolidBrush clear(
@@ -6558,6 +7216,7 @@ private:
             draw_rows(
                 graphics, layout, columns, plan, dirty_bounds);
         }
+        draw_splitter_grips(graphics, layout);
         graphics.Restore(saved);
     }
 
@@ -6565,6 +7224,7 @@ private:
         std::size_t row = lv::no_album;
         std::uint8_t render_class = 0U;
         fb2k::imageRef image;
+        stage_artwork::OwnerKey presented_owner{};
         const Gdiplus::Bitmap* bitmap = nullptr;
         std::uint64_t revision = 0U;
         bool prepare_for_frame = false;
@@ -6576,15 +7236,18 @@ private:
     }
 
     std::uint64_t gpu_artwork_revision(
-        std::size_t row) const noexcept {
-        const auto* album = album_for_projection(row);
-        const std::uint64_t token =
-            album ? album->stable_id : 0U;
-        const std::uint64_t generation =
-            runtime_library_ ? runtime_library_->generation : 0U;
-        std::uint64_t value =
-            token ^ (generation + 0x9E3779B97F4A7C15ULL +
-                     (token << 6U) + (token >> 2U));
+        const stage_artwork::OwnerKey& owner) const noexcept {
+        std::uint64_t value = 1469598103934665603ULL;
+        const auto mix = [&value](std::uint64_t field) noexcept {
+            value ^= field;
+            value *= 1099511628211ULL;
+        };
+        mix(owner.library_generation);
+        mix(owner.album_token);
+        mix(owner.pixel_width);
+        mix(owner.pixel_height);
+        mix(owner.dpi_percent);
+        mix(owner.render_class);
         return value == 0U ? 1U : value;
     }
 
@@ -6607,13 +7270,13 @@ private:
             return false;
         }
         try {
-            auto image =
-                artwork_for_row(row, layout, render_class);
-            if (!image.is_valid()) {
+            auto presentation = resolve_artwork_for_row(
+                row, layout, render_class);
+            if (!presentation.available()) {
                 return true;
             }
             auto* native = static_cast<Gdiplus::Bitmap*>(
-                image->getNative());
+                presentation.image->getNative());
             if (!native ||
                 native->GetLastStatus() != Gdiplus::Ok ||
                 native->GetWidth() == 0U ||
@@ -6625,12 +7288,13 @@ private:
             // back and forth during preflight.
             const std::uint64_t revision =
                 gpu_artwork_frame_index_.canonical_revision(
-                    native, gpu_artwork_revision(row));
+                    native, presentation.revision);
             gpu_artwork_frame_.push_back(
                 GpuArtworkFrameEntry{
                     row,
                     render_class,
-                    std::move(image),
+                    std::move(presentation.image),
+                    presentation.owner,
                     native,
                     revision,
                     false});
@@ -6659,70 +7323,19 @@ private:
                 projection_count(), selected_row_)) {
             return true;
         }
-        switch (configuration_.render_mode) {
-        case lv::RenderMode::single_cover:
+        if (configuration_.render_mode ==
+                lv::RenderMode::single_cover) {
             return add_gpu_artwork(
                 selected_row_, 0U, layout);
-        case lv::RenderMode::cover_flow:
-            for (int offset = -3; offset <= 3; ++offset) {
-                if (!add_gpu_artwork(
-                        offset_row(selected_row_, offset),
-                        0U,
-                        layout)) {
-                    return false;
-                }
-            }
-            return true;
-        case lv::RenderMode::binder_flip: {
-            const auto current =
-                (selected_row_ / 4U) * 4U;
-            const auto previous =
-                render_state_.transition_from == lv::no_album
-                    ? current
-                    : (render_state_.transition_from / 4U) * 4U;
-            for (const auto start : {previous, current}) {
-                for (std::size_t item = 0U; item < 4U; ++item) {
-                    if (!add_gpu_artwork(
-                            start + item, 0U, layout)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
         }
-        case lv::RenderMode::shelf:
-            for (int offset = -4; offset <= 4; ++offset) {
-                if (!add_gpu_artwork(
-                        offset_row(selected_row_, offset),
-                        0U,
-                        layout)) {
-                    return false;
-                }
+        const auto plan = mosaic_plan(layout);
+        for (std::size_t item = 0U;
+             item < plan.visible_count();
+             ++item) {
+            if (!add_gpu_artwork(
+                    plan.row_at(item), 0U, layout)) {
+                return false;
             }
-            return true;
-        case lv::RenderMode::mosaic_wall: {
-            const auto metrics = artwork_size::stage_metrics(
-                lv::RenderMode::mosaic_wall,
-                layout.stage.Width,
-                layout.stage.Height,
-                dpi_scale(m_hWnd));
-            const auto count = std::min<std::size_t>(
-                64U,
-                static_cast<std::size_t>(
-                    metrics.columns * metrics.rows));
-            const auto half = count / 2U;
-            const auto start =
-                selected_row_ > half
-                    ? selected_row_ - half
-                    : 0U;
-            for (std::size_t item = 0U; item < count; ++item) {
-                if (!add_gpu_artwork(
-                        start + item, 0U, layout)) {
-                    return false;
-                }
-            }
-            return true;
-        }
         }
         return true;
     }
@@ -6734,14 +7347,7 @@ private:
             layout.row_height <= 0.0F) {
             return true;
         }
-        const auto display_rows = visual_row_count();
-        const auto rows_visible = visible_rows(layout);
-        const auto window = lv::virtualization_policy::calculate(
-            display_rows,
-            first_visible_row_,
-            rows_visible,
-            static_cast<std::size_t>(
-                configuration_.overscan_rows));
+        const auto window = table_row_window(layout);
         const auto paint_begin = std::max(
             window.render_begin,
             first_visible_row_ +
@@ -6773,6 +7379,20 @@ private:
             return nullptr;
         }
         return &gpu_artwork_frame_[entry_index];
+    }
+
+    bool gpu_exact_album_backdrop_frame_ready(
+        bool draw_stage,
+        bool draw_album_art) const noexcept {
+        if (!draw_stage || !draw_album_art ||
+            !album_art_backdrop_direct_ready()) {
+            return true;
+        }
+        const auto* exact =
+            static_cast<const Gdiplus::Bitmap*>(
+                album_art_backdrop_direct_owner_->getNative());
+        const auto* artwork = gpu_artwork(selected_row_, 0U);
+        return exact && artwork && artwork->bitmap == exact;
     }
 
     bool gpu_draw_image_contained(
@@ -6837,14 +7457,19 @@ private:
             bounds.Height <= 1.0F) {
             return true;
         }
-        const float scale = dpi_scale(m_hWnd);
         const float opacity =
             std::clamp(opacity_value, 0.0F, 1.0F);
-        const auto metrics = frame_style::metrics(
-            bounds.Width, bounds.Height, scale);
-        if (!metrics.valid()) {
+        const auto frame_plan = frame_style::resolve(
+            bounds.Width,
+            bounds.Height,
+            dpi_scale(m_hWnd),
+            configuration_.artwork_border_weight,
+            configuration_.artwork_shadow_depth,
+            configuration_.artwork_border_tone);
+        if (!frame_plan.valid()) {
             return false;
         }
+        const auto& metrics = frame_plan.geometry;
         const auto primary =
             palette_.valid
                 ? palette_.primary
@@ -6857,28 +7482,77 @@ private:
             palette_.valid
                 ? palette_.accent
                 : Gdiplus::Color(255, 215, 222, 232);
+        const auto border_tone = artwork_frame_tone(
+            frame_plan.border_tone,
+            selected,
+            primary,
+            accent);
         const auto dark = shade(
             blend(primary, secondary, 0.62F), -0.52F);
-        const Gdiplus::RectF shadow(
-            bounds.X + metrics.shadow_offset,
-            bounds.Y + metrics.shadow_offset,
-            bounds.Width,
-            bounds.Height);
-        bool ok = gpu_scene_resources_.draw_rounded_rectangle(
-            d2d_rect(shadow),
-            metrics.corner_radius,
-            d2d_color(Gdiplus::Color(
-                static_cast<BYTE>(104.0F * opacity),
-                0,
-                0,
-                0)),
-            metrics.shadow_width);
+        const auto surround = [&bounds](
+                                  float spread,
+                                  float offset_y) noexcept {
+            return Gdiplus::RectF(
+                bounds.X - spread,
+                bounds.Y - spread + offset_y,
+                bounds.Width + spread * 2.0F,
+                bounds.Height + spread * 2.0F);
+        };
+
+        bool ok = true;
+        if (frame_plan.draw_ambient_shadow) {
+            const auto ambient = surround(
+                metrics.ambient_spread,
+                metrics.ambient_offset_y);
+            ok &= gpu_scene_resources_.fill_rounded_rectangle(
+                d2d_rect(ambient),
+                metrics.corner_radius +
+                    metrics.ambient_spread,
+                d2d_color(Gdiplus::Color(
+                    scaled_alpha(
+                        frame_plan.ambient_alpha,
+                        opacity),
+                    0,
+                    0,
+                    0)));
+        }
+        if (frame_plan.draw_contact_shadow) {
+            const auto contact = surround(
+                metrics.contact_spread,
+                metrics.contact_offset_y);
+            ok &= gpu_scene_resources_.fill_rounded_rectangle(
+                d2d_rect(contact),
+                metrics.corner_radius +
+                    metrics.contact_spread,
+                d2d_color(Gdiplus::Color(
+                    scaled_alpha(
+                        frame_plan.contact_alpha,
+                        opacity),
+                    0,
+                    0,
+                    0)));
+        }
+        if (selected &&
+            frame_plan.draw_selection_halo) {
+            const auto halo = surround(
+                metrics.selection_halo_spread, 0.0F);
+            ok &= gpu_scene_resources_.draw_rounded_rectangle(
+                d2d_rect(halo),
+                metrics.corner_radius +
+                    metrics.selection_halo_spread,
+                d2d_color(alpha(
+                    border_tone,
+                    scaled_alpha(
+                        frame_plan.selection_halo_alpha,
+                        opacity))),
+                metrics.selection_halo_width);
+        }
         ok &= gpu_scene_resources_.fill_rounded_rectangle(
             d2d_rect(bounds),
             metrics.corner_radius,
             d2d_color(alpha(
                 dark,
-                static_cast<BYTE>(248.0F * opacity))));
+                scaled_alpha(248U, opacity))));
         const Gdiplus::RectF image_bounds(
             bounds.X + metrics.image_inset,
             bounds.Y + metrics.image_inset,
@@ -6895,83 +7569,18 @@ private:
                         *artwork, image_bounds, opacity)
                   : gpu_draw_placeholder_cover(
                         image_bounds, opacity);
-        ok &= gpu_scene_resources_.draw_rounded_rectangle(
-            d2d_rect(bounds),
-            metrics.corner_radius,
-            d2d_color(alpha(
-                accent,
-                static_cast<BYTE>(
-                    (selected ? 72.0F : 22.0F) * opacity))),
-            metrics.glow_width);
-        ok &= gpu_scene_resources_.draw_rounded_rectangle(
-            d2d_rect(bounds),
-            metrics.corner_radius,
-            d2d_color(alpha(
-                dark,
-                static_cast<BYTE>(232.0F * opacity))),
-            metrics.edge_width);
-        const auto border =
-            selected
-                ? alpha(
-                      accent,
-                      static_cast<BYTE>(218.0F * opacity))
-                : Gdiplus::Color(
-                      static_cast<BYTE>(58.0F * opacity),
-                      255,
-                      255,
-                      255);
-        ok &= gpu_scene_resources_.draw_rounded_rectangle(
-            d2d_rect(bounds),
-            metrics.corner_radius,
-            d2d_color(border),
-            metrics.highlight_width);
-        if (metrics.detailed) {
-            const float inset = metrics.line_inset;
-            const auto highlight = d2d_color(alpha(
-                blend(
-                    accent,
-                    Gdiplus::Color(255, 255, 255, 255),
-                    0.46F),
-                static_cast<BYTE>(
-                    (selected ? 176.0F : 88.0F) * opacity)));
-            const auto depth = d2d_color(alpha(
-                dark,
-                static_cast<BYTE>(
-                    (selected ? 242.0F : 184.0F) * opacity)));
-            ok &= gpu_scene_resources_.draw_line(
-                D2D1::Point2F(
-                    bounds.X + inset, bounds.Y + inset),
-                D2D1::Point2F(
-                    bounds.GetRight() - inset,
-                    bounds.Y + inset),
-                highlight,
-                metrics.highlight_width);
-            ok &= gpu_scene_resources_.draw_line(
-                D2D1::Point2F(
-                    bounds.X + inset, bounds.Y + inset),
-                D2D1::Point2F(
-                    bounds.X + inset,
-                    bounds.GetBottom() - inset),
-                highlight,
-                metrics.highlight_width);
-            ok &= gpu_scene_resources_.draw_line(
-                D2D1::Point2F(
-                    bounds.X + inset,
-                    bounds.GetBottom() - inset),
-                D2D1::Point2F(
-                    bounds.GetRight() - inset,
-                    bounds.GetBottom() - inset),
-                depth,
-                metrics.highlight_width);
-            ok &= gpu_scene_resources_.draw_line(
-                D2D1::Point2F(
-                    bounds.GetRight() - inset,
-                    bounds.Y + inset),
-                D2D1::Point2F(
-                    bounds.GetRight() - inset,
-                    bounds.GetBottom() - inset),
-                depth,
-                metrics.highlight_width);
+        if (frame_plan.draw_edge) {
+            ok &= gpu_scene_resources_.draw_rounded_rectangle(
+                d2d_rect(bounds),
+                metrics.corner_radius,
+                d2d_color(alpha(
+                    border_tone,
+                    scaled_alpha(
+                        selected
+                            ? frame_plan.selected_edge_alpha
+                            : frame_plan.unselected_edge_alpha,
+                        opacity))),
+                metrics.edge_width);
         }
         (void)layout;
         return ok;
@@ -6991,506 +7600,109 @@ private:
             palette_.valid
                 ? palette_.secondary
                 : Gdiplus::Color(255, 10, 12, 17);
-        const auto accent =
-            palette_.valid
-                ? palette_.accent
-                : Gdiplus::Color(255, 180, 190, 206);
         const auto media_plan = background_policy::compose(
             static_cast<std::int32_t>(
                 configuration_.background_source),
             background_media_.valid(),
             configuration_.background_tint_percent,
-            configuration_.background_scrim_percent);
+            configuration_.background_scrim_percent,
+            configuration_.glass_strength_percent);
         bool ok = true;
-        if (media_plan.draw_custom_raster) {
-            if (media_plan.tint_alpha > 0U) {
-                ok &= gpu_scene_resources_.fill_rectangle(
-                    d2d_rect(layout.stage),
-                    d2d_color(alpha(
-                        blend(
-                            shade(primary, -0.42F),
-                            shade(secondary, -0.50F),
-                            0.5F),
-                        media_plan.tint_alpha)));
-            }
-            if (media_plan.scrim_alpha > 0U) {
-                ok &= gpu_scene_resources_.fill_rectangle(
-                    d2d_rect(layout.stage),
-                    d2d_color(Gdiplus::Color(
-                        media_plan.scrim_alpha, 0, 0, 0)));
-            }
-        } else {
+        if (!media_plan.draw_custom_raster) {
             ok &= gpu_scene_resources_.fill_rectangle(
                 d2d_rect(layout.stage),
-                d2d_color(blend(
-                    shade(primary, -0.67F),
-                    shade(secondary, -0.76F),
-                    0.5F)));
-            ok &= gpu_scene_resources_.fill_ellipse(
-                D2D1::Ellipse(
-                    D2D1::Point2F(
-                        layout.stage.X +
-                            layout.stage.Width * 0.30F,
-                        layout.stage.Y +
-                            layout.stage.Height * 0.18F),
-                    layout.stage.Width * 0.34F,
-                    layout.stage.Height * 0.30F),
-                d2d_color(alpha(
-                    blend(primary, accent, 0.28F), 34)));
-            ok &= gpu_scene_resources_.fill_rectangle(
-                d2d_rect(layout.stage),
-                d2d_color(alpha(
-                    blend(primary, accent, 0.12F), 12)));
-            constexpr int material_lines = 9;
-            for (int line = 1;
-                 line <= material_lines;
-                 ++line) {
-                const float fraction =
-                    static_cast<float>(line) /
-                    static_cast<float>(material_lines + 1);
-                const float y =
-                    layout.stage.Y +
-                    layout.stage.Height * fraction;
-                ok &= gpu_scene_resources_.draw_line(
-                    D2D1::Point2F(layout.stage.X, y),
-                    D2D1::Point2F(
-                        layout.stage.GetRight(),
-                        y - layout.stage.Height * 0.055F),
-                    d2d_color(alpha(
-                        blend(primary, accent, 0.22F), 8)),
-                    1.0F);
-            }
-            if (album_art_backdrop_selected() &&
-                album_art_backdrop_presentable()) {
+                d2d_color(
+                    media_plan.draw_album_art &&
+                            album_art_backdrop_uniform_ready()
+                        ? palette_.mean
+                        : blend(
+                              shade(primary, -0.68F),
+                              shade(secondary, -0.78F),
+                              0.5F)));
+        }
+        if (media_plan.draw_album_art) {
+            if (album_art_backdrop_direct_ready()) {
+                const auto* exact =
+                    static_cast<const Gdiplus::Bitmap*>(
+                        album_art_backdrop_direct_owner_
+                            ->getNative());
+                const auto* artwork =
+                    gpu_artwork(selected_row_, 0U);
+                if (artwork && artwork->bitmap == exact) {
+                    ok &= gpu_renderer_.draw_bitmap_aspect_fill(
+                        artwork->bitmap,
+                        artwork->revision,
+                        d2d_rect(layout.stage),
+                        1.0F);
+                } else {
+                    // Never report a coherent GPU backdrop when the exact
+                    // accepted class-0 frame missed admission. Returning
+                    // false selects the existing full-quality CPU fallback.
+                    ok = false;
+                }
+            } else if (album_art_backdrop_presentable()) {
                 ok &= gpu_renderer_.draw_bitmap_aspect_fill(
                     album_art_backdrop_.get(),
                     album_art_backdrop_revision_,
                     d2d_rect(layout.stage),
-                    album_backdrop::opacity(
-                        configuration_.
-                            album_art_opacity_percent));
+                    1.0F);
             }
         }
-        const float edge_x =
-            std::max(8.0F, layout.stage.Width * 0.055F);
-        const float edge_y =
-            std::max(8.0F, layout.stage.Height * 0.075F);
-        const BYTE vignette =
-            media_plan.draw_custom_raster
-                ? media_plan.vignette_alpha
-                : 72U;
-        ok &= gpu_scene_resources_.fill_rectangle(
-            D2D1::RectF(
-                layout.stage.X,
-                layout.stage.Y,
-                layout.stage.X + edge_x,
-                layout.stage.GetBottom()),
-            d2d_color(Gdiplus::Color(
-                vignette, 0, 0, 0)));
-        ok &= gpu_scene_resources_.fill_rectangle(
-            D2D1::RectF(
-                layout.stage.GetRight() - edge_x,
-                layout.stage.Y,
-                layout.stage.GetRight(),
-                layout.stage.GetBottom()),
-            d2d_color(Gdiplus::Color(
-                vignette, 0, 0, 0)));
-        ok &= gpu_scene_resources_.fill_rectangle(
-            D2D1::RectF(
-                layout.stage.X,
-                layout.stage.Y,
-                layout.stage.GetRight(),
-                layout.stage.Y + edge_y),
-            d2d_color(Gdiplus::Color(
-                static_cast<BYTE>(vignette / 2U),
-                0,
-                0,
-                0)));
-        ok &= gpu_scene_resources_.fill_rectangle(
-            D2D1::RectF(
-                layout.stage.X,
-                layout.stage.GetBottom() - edge_y,
-                layout.stage.GetRight(),
-                layout.stage.GetBottom()),
-            d2d_color(Gdiplus::Color(
-                vignette, 0, 0, 0)));
-        ok &= gpu_scene_resources_.draw_line(
-            D2D1::Point2F(
-                layout.stage.X,
-                layout.stage.GetBottom() - 1.0F),
-            D2D1::Point2F(
-                layout.stage.GetRight(),
-                layout.stage.GetBottom() - 1.0F),
-            d2d_color(alpha(accent, 74)),
-            1.0F);
+        if (media_plan.tint_alpha > 0U) {
+            ok &= gpu_scene_resources_.fill_rectangle(
+                d2d_rect(layout.stage),
+                d2d_color(alpha(
+                    blend(
+                        shade(primary, -0.18F),
+                        shade(secondary, -0.28F),
+                        0.42F),
+                    media_plan.tint_alpha)));
+        }
+        if (media_plan.scrim_alpha > 0U) {
+            ok &= gpu_scene_resources_.fill_rectangle(
+                d2d_rect(layout.stage),
+                d2d_color(Gdiplus::Color(
+                    media_plan.scrim_alpha, 0, 0, 0)));
+        }
+        if (media_plan.glass_alpha > 0U) {
+            ok &= gpu_scene_resources_.fill_rectangle(
+                d2d_rect(layout.stage),
+                d2d_color(alpha(
+                    blend(
+                        Gdiplus::Color(255, 244, 248, 252),
+                        primary,
+                        0.12F),
+                    media_plan.glass_alpha)));
+        }
         return ok;
     }
 
     bool gpu_draw_single_cover(const Layout& layout) noexcept {
-        const float scale = dpi_scale(m_hWnd);
-        const float size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::single_cover,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
         return gpu_draw_cover(
             selected_row_,
             layout,
-            Gdiplus::RectF(
-                layout.stage.X +
-                    (layout.stage.Width - size) * 0.5F,
-                visual_style::artwork_content_y(
-                    lv::RenderMode::single_cover,
-                    layout.stage.Y,
-                    layout.stage.Height,
-                    size,
-                    dpi_percent(m_hWnd)),
-                size,
-                size),
+            single_cover_bounds(layout),
             1.0F,
             true);
     }
 
-    bool gpu_draw_cover_flow(const Layout& layout) noexcept {
-        const float scale = dpi_scale(m_hWnd);
-        const float center_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::cover_flow,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        const float spacing =
-            std::max(34.0F * scale, center_size * 0.56F);
-        const float center_x =
-            layout.stage.X + layout.stage.Width * 0.5F;
-        const float content_y =
-            visual_style::artwork_content_y(
-                lv::RenderMode::cover_flow,
-                layout.stage.Y,
-                layout.stage.Height,
-                center_size,
-                dpi_percent(m_hWnd));
-        const float progress = std::clamp(
-            render_state_.transition_progress, 0.0F, 1.0F);
-        const float eased =
-            progress * progress * (3.0F - 2.0F * progress);
-        const float direction =
-            render_state_.direction ==
-                    mode_state::NavigationDirection::next
-                ? 1.0F
-                : (render_state_.direction ==
-                           mode_state::NavigationDirection::previous
-                       ? -1.0F
-                       : 0.0F);
-        const float transition_offset =
-            direction * (1.0F - eased);
-        constexpr std::array<int, 7> order{
-            -3, 3, -2, 2, -1, 1, 0};
-        bool ok = true;
-        for (const int offset : order) {
-            const auto row = offset_row(selected_row_, offset);
-            if (row == lv::no_album) {
-                continue;
-            }
-            const float position =
-                static_cast<float>(offset) +
-                transition_offset;
-            const float distance = std::abs(position);
-            const float size =
-                center_size *
-                std::max(0.42F, 1.0F - distance * 0.15F);
-            ok &= gpu_draw_cover(
-                row,
-                layout,
-                Gdiplus::RectF(
-                    center_x + position * spacing -
-                        size * 0.5F,
-                    content_y + distance * 7.0F * scale,
-                    size,
-                    size),
-                std::max(
-                    0.32F, 1.0F - distance * 0.19F),
-                row == selected_row_);
-        }
-        return ok;
-    }
-
-    bool gpu_draw_binder_page(
-        const Layout& layout,
-        std::size_t page_start,
-        float x_offset,
-        float opacity_value) noexcept {
-        const float scale = dpi_scale(m_hWnd);
-        const float page_height =
-            std::max(
-                0.0F,
-                layout.stage.Height - 18.0F * scale);
-        const float page_width = std::min(
-            layout.stage.Width - 34.0F * scale,
-            page_height * 1.42F);
-        const Gdiplus::RectF page(
-            layout.stage.X +
-                (layout.stage.Width - page_width) * 0.5F +
-                x_offset,
-            visual_style::artwork_content_y(
-                lv::RenderMode::binder_flip,
-                layout.stage.Y,
-                layout.stage.Height,
-                page_height,
-                dpi_percent(m_hWnd)),
-            page_width,
-            page_height);
-        const float opacity =
-            std::clamp(opacity_value, 0.0F, 1.0F);
-        bool ok = gpu_scene_resources_.fill_rounded_rectangle(
-            d2d_rect(page),
-            10.0F * scale,
-            d2d_color(Gdiplus::Color(
-                static_cast<BYTE>(220.0F * opacity),
-                19,
-                22,
-                28)));
-        ok &= gpu_scene_resources_.draw_rounded_rectangle(
-            d2d_rect(page),
-            10.0F * scale,
-            d2d_color(Gdiplus::Color(
-                static_cast<BYTE>(85.0F * opacity),
-                255,
-                255,
-                255)),
-            1.0F * scale);
-        const float gutter = 12.0F * scale;
-        const float cover_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::binder_flip,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        for (std::size_t item = 0U; item < 4U; ++item) {
-            const auto row = page_start + item;
-            if (row >= projection_count()) {
-                continue;
-            }
-            const float column =
-                static_cast<float>(item % 2U);
-            const float line =
-                static_cast<float>(item / 2U);
-            const Gdiplus::RectF pocket(
-                page.X + gutter +
-                    column * (cover_size + gutter),
-                page.Y + gutter +
-                    line * (cover_size + gutter),
-                cover_size,
-                cover_size);
-            ok &= gpu_scene_resources_.fill_rounded_rectangle(
-                d2d_rect(pocket),
-                3.0F * scale,
-                d2d_color(Gdiplus::Color(
-                    static_cast<BYTE>(38.0F * opacity),
-                    255,
-                    255,
-                    255)));
-            ok &= gpu_draw_cover(
-                row,
-                layout,
-                pocket,
-                opacity,
-                row == selected_row_);
-        }
-        ok &= gpu_scene_resources_.draw_line(
-            D2D1::Point2F(
-                page.X + page.Width * 0.5F,
-                page.Y + 6.0F * scale),
-            D2D1::Point2F(
-                page.X + page.Width * 0.5F,
-                page.GetBottom() - 6.0F * scale),
-            d2d_color(Gdiplus::Color(
-                static_cast<BYTE>(75.0F * opacity),
-                255,
-                255,
-                255)),
-            1.0F * scale);
-        return ok;
-    }
-
-    bool gpu_draw_binder(const Layout& layout) noexcept {
-        const auto current =
-            selected_row_ == lv::no_album
-                ? 0U
-                : (selected_row_ / 4U) * 4U;
-        if (!render_state_.transitioning) {
-            return gpu_draw_binder_page(
-                layout, current, 0.0F, 1.0F);
-        }
-        const auto previous =
-            render_state_.transition_from == lv::no_album
-                ? current
-                : (render_state_.transition_from / 4U) * 4U;
-        if (previous == current) {
-            return gpu_draw_binder_page(
-                layout, current, 0.0F, 1.0F);
-        }
-        const float progress = std::clamp(
-            render_state_.transition_progress, 0.0F, 1.0F);
-        const float eased =
-            progress * progress * (3.0F - 2.0F * progress);
-        const float direction =
-            current > previous ? 1.0F : -1.0F;
-        bool ok = gpu_draw_binder_page(
-            layout,
-            previous,
-            -direction * eased * layout.stage.Width,
-            1.0F - eased * 0.45F);
-        ok &= gpu_draw_binder_page(
-            layout,
-            current,
-            direction * (1.0F - eased) *
-                layout.stage.Width,
-            0.55F + eased * 0.45F);
-        return ok;
-    }
-
-    bool gpu_draw_shelf(const Layout& layout) noexcept {
-        const float scale = dpi_scale(m_hWnd);
-        const float cover_size = static_cast<float>(
-            artwork_size::stage_metrics(
-                lv::RenderMode::shelf,
-                layout.stage.Width,
-                layout.stage.Height,
-                scale)
-                .cover_extent_px);
-        const float spacing = cover_size * 0.58F;
-        const float center_x =
-            layout.stage.X + layout.stage.Width * 0.5F;
-        const float shelf_y =
-            visual_style::artwork_content_y(
-                lv::RenderMode::shelf,
-                layout.stage.Y,
-                layout.stage.Height,
-                cover_size,
-                dpi_percent(m_hWnd)) +
-            cover_size;
-        bool ok = gpu_scene_resources_.draw_line(
-            D2D1::Point2F(
-                layout.stage.X + 14.0F * scale,
-                shelf_y),
-            D2D1::Point2F(
-                layout.stage.GetRight() -
-                    14.0F * scale,
-                shelf_y),
-            d2d_color(alpha(
-                palette_.valid
-                    ? palette_.accent
-                    : Gdiplus::Color(
-                          255, 210, 217, 229),
-                92)),
-            3.0F * scale);
-        const float direction =
-            render_state_.direction ==
-                    mode_state::NavigationDirection::next
-                ? 1.0F
-                : (render_state_.direction ==
-                           mode_state::NavigationDirection::previous
-                       ? -1.0F
-                       : 0.0F);
-        const float transition =
-            direction *
-            (1.0F - render_state_.transition_progress);
-        constexpr std::array<int, 9> order{
-            -4, 4, -3, 3, -2, 2, -1, 1, 0};
-        for (const int offset : order) {
-            const auto row = offset_row(selected_row_, offset);
-            if (row == lv::no_album) {
-                continue;
-            }
-            const float position =
-                static_cast<float>(offset) + transition;
-            const float distance = std::abs(position);
-            const float size =
-                cover_size *
-                std::max(0.62F, 1.0F - distance * 0.07F);
-            ok &= gpu_draw_cover(
-                row,
-                layout,
-                Gdiplus::RectF(
-                    center_x + position * spacing -
-                        size * 0.5F,
-                    shelf_y - size,
-                    size,
-                    size),
-                std::max(
-                    0.38F, 1.0F - distance * 0.12F),
-                row == selected_row_);
-        }
-        return ok;
-    }
-
     bool gpu_draw_mosaic(const Layout& layout) noexcept {
-        const float scale = dpi_scale(m_hWnd);
-        const Gdiplus::RectF area(
-            layout.stage.X + 10.0F * scale,
-            visual_style::artwork_content_y(
-                lv::RenderMode::mosaic_wall,
-                layout.stage.Y,
-                layout.stage.Height,
-                std::max(
-                    0.0F,
-                    layout.stage.Height - 16.0F * scale),
-                dpi_percent(m_hWnd)),
-            std::max(
-                0.0F,
-                layout.stage.Width - 20.0F * scale),
-            std::max(
-                0.0F,
-                layout.stage.Height - 16.0F * scale));
-        const auto metrics = artwork_size::stage_metrics(
-            lv::RenderMode::mosaic_wall,
-            layout.stage.Width,
-            layout.stage.Height,
-            scale);
-        const auto columns =
-            static_cast<std::size_t>(metrics.columns);
-        const auto lines =
-            static_cast<std::size_t>(metrics.rows);
-        const float gap = 6.0F * scale;
-        const float cell =
-            static_cast<float>(metrics.cover_extent_px);
-        const auto count = std::min<std::size_t>(
-            64U, columns * lines);
-        const auto half = count / 2U;
-        const auto start =
-            selected_row_ > half
-                ? selected_row_ - half
-                : 0U;
+        const auto plan = mosaic_plan(layout);
         bool ok = true;
-        for (std::size_t item = 0U;
-             item < count;
-             ++item) {
-            const auto row = start + item;
-            if (row >= projection_count()) {
-                break;
+        for (std::size_t paint_index = 0U;
+             paint_index < plan.visible_count();
+             ++paint_index) {
+            const auto row = plan.paint_row_at(paint_index);
+            if (row == lv::no_album) {
+                continue;
             }
-            const auto column =
-                item % std::max<std::size_t>(1U, columns);
-            const auto line =
-                item / std::max<std::size_t>(1U, columns);
+            const auto cell = plan.bounds_for_row(row);
             ok &= gpu_draw_cover(
                 row,
                 layout,
                 Gdiplus::RectF(
-                    area.X +
-                        static_cast<float>(column) *
-                            (cell + gap),
-                    area.Y +
-                        static_cast<float>(line) *
-                            (cell + gap),
-                    cell,
-                    cell),
-                row == selected_row_ ? 1.0F : 0.72F,
+                    cell.x, cell.y, cell.width, cell.height),
+                row == selected_row_ ? 1.0F : 0.82F,
                 row == selected_row_);
         }
         return ok;
@@ -7502,22 +7714,11 @@ private:
             return true;
         }
         bool ok = gpu_draw_stage_background(layout);
-        switch (configuration_.render_mode) {
-        case lv::RenderMode::single_cover:
-            ok &= gpu_draw_single_cover(layout);
-            break;
-        case lv::RenderMode::binder_flip:
-            ok &= gpu_draw_binder(layout);
-            break;
-        case lv::RenderMode::cover_flow:
-            ok &= gpu_draw_cover_flow(layout);
-            break;
-        case lv::RenderMode::shelf:
-            ok &= gpu_draw_shelf(layout);
-            break;
-        case lv::RenderMode::mosaic_wall:
+        if (configuration_.render_mode ==
+                lv::RenderMode::mosaic_wall) {
             ok &= gpu_draw_mosaic(layout);
-            break;
+        } else {
+            ok &= gpu_draw_single_cover(layout);
         }
         return ok;
     }
@@ -7595,6 +7796,71 @@ private:
         return ok;
     }
 
+    bool gpu_draw_column_separators(
+        const Layout& layout) noexcept {
+        const auto bands =
+            layout_policy::table_column_bands(layout.policy);
+        const auto visibility =
+            layout_policy::table_column_visibility(layout.policy);
+        const float scale = dpi_scale(m_hWnd);
+        bool ok = true;
+        std::size_t previous =
+            table_interaction::column_count;
+        for (std::size_t index = 0U;
+             index < table_interaction::column_count;
+             ++index) {
+            if (!visibility.values[index]) {
+                continue;
+            }
+            if (previous != table_interaction::column_count) {
+                const int left_right =
+                    bands[previous].x +
+                    std::max(0, bands[previous].width);
+                const int boundary =
+                    left_right +
+                    (bands[index].x - left_right) / 2;
+                const auto left = layout_policy::layout_column(
+                    static_cast<table_interaction::Column>(
+                        previous));
+                const auto right = layout_policy::layout_column(
+                    static_cast<table_interaction::Column>(index));
+                const bool dragging =
+                    column_dragging_ &&
+                    column_drag_left_ == left &&
+                    column_drag_right_ == right;
+                const bool hovered =
+                    column_separator_hover_.hit &&
+                    column_separator_hover_.left == left &&
+                    column_separator_hover_.right == right;
+                const auto color =
+                    dragging || hovered
+                        ? alpha(
+                              palette_.valid
+                                  ? palette_.accent
+                                  : Gdiplus::Color(
+                                        255, 218, 225, 236),
+                              dragging ? 210 : 142)
+                        : Gdiplus::Color(
+                              34, 255, 255, 255);
+                ok &= gpu_scene_resources_.draw_line(
+                    D2D1::Point2F(
+                        static_cast<float>(boundary),
+                        layout.column_header.Y +
+                            5.0F * scale),
+                    D2D1::Point2F(
+                        static_cast<float>(boundary),
+                        layout.column_header.GetBottom() -
+                            5.0F * scale),
+                    d2d_color(color),
+                    dragging
+                        ? 2.0F * scale
+                        : hovered ? 1.5F * scale : 1.0F);
+            }
+            previous = index;
+        }
+        return ok;
+    }
+
     bool gpu_draw_column_header(
         const Layout& layout,
         const Columns& columns) noexcept {
@@ -7641,7 +7907,9 @@ private:
                 GpuTextAlignment::leading);
         }
         ok &= label(
-            L"ALBUM",
+            library_refresh_unavailable_
+                ? L"LIBRARY REFRESH UNAVAILABLE"
+                : L"ALBUM",
             columns.album_x,
             columns.album_width,
             GpuTextAlignment::leading);
@@ -7659,6 +7927,7 @@ private:
                 columns.tracks_width,
                 GpuTextAlignment::trailing);
         }
+        ok &= gpu_draw_column_separators(layout);
         ok &= gpu_scene_resources_.draw_line(
             D2D1::Point2F(
                 layout.column_header.X,
@@ -7668,6 +7937,55 @@ private:
                 layout.column_header.GetBottom() - 1.0F),
             d2d_color(Gdiplus::Color(
                 54, 255, 255, 255)));
+        return ok;
+    }
+
+    bool gpu_draw_title_with_marquee(
+        std::wstring_view title,
+        const Gdiplus::RectF& cell,
+        float font_size,
+        Gdiplus::Color color,
+        std::size_t visual_row,
+        std::uint64_t stable_album_token,
+        table_interaction::MarqueeItem item,
+        std::size_t track_index =
+            table_interaction::no_row) noexcept {
+        if (!marquee_animates_row(
+                visual_row, stable_album_token,
+                item, track_index)) {
+            return gpu_scene_resources_.draw_text(
+                title,
+                d2d_rect(cell),
+                font_size,
+                GpuTextAlignment::leading,
+                d2d_color(color),
+                true);
+        }
+        auto* target = gpu_renderer_.target();
+        if (!target) {
+            return false;
+        }
+        target->PushAxisAlignedClip(
+            d2d_rect(cell),
+            D2D1_ANTIALIAS_MODE_ALIASED);
+        const float left =
+            cell.X - marquee_plan_.offset_px;
+        const float safety =
+            4.0F * dpi_scale(m_hWnd);
+        const bool ok = gpu_scene_resources_.draw_text(
+            title,
+            D2D1::RectF(
+                left,
+                cell.Y,
+                left +
+                    marquee_text_extent_px(cell.Width) +
+                    safety,
+                cell.GetBottom()),
+            font_size,
+            GpuTextAlignment::leading,
+            d2d_color(color),
+            true);
+        target->PopAxisAlignedClip();
         return ok;
     }
 
@@ -7698,12 +8016,7 @@ private:
             d2d_rect(layout.rows),
             D2D1_ANTIALIAS_MODE_ALIASED);
         const auto rows_visible = visible_rows(layout);
-        const auto window = lv::virtualization_policy::calculate(
-            display_rows,
-            first_visible_row_,
-            rows_visible,
-            static_cast<std::size_t>(
-                configuration_.overscan_rows));
+        const auto window = table_row_window(layout);
         const auto paint_begin = std::max(
             window.render_begin,
             first_visible_row_ +
@@ -7822,11 +8135,9 @@ private:
                 }
                 const float number_x =
                     row_bounds.X + 20.0F * scale;
-                const float title_x = std::max(
-                    number_x + 30.0F * scale,
-                    layout.show_artist
-                        ? columns.artist_x
-                        : columns.album_x);
+                const auto title_cell =
+                    track_title_cell(layout, columns, row_bounds);
+                const float title_x = title_cell.X;
                 const float duration_width =
                     58.0F * scale;
                 const float duration_x =
@@ -7862,26 +8173,22 @@ private:
                                   visual_style::row_primary)
                             : style_color(
                                   visual_style::row_secondary)));
-                ok &= gpu_scene_resources_.draw_text(
+                ok &= gpu_draw_title_with_marquee(
                     track.title.empty()
                         ? std::wstring_view(
                               L"Unknown title")
                         : std::wstring_view(track.title),
-                    D2D1::RectF(
-                        title_x,
-                        row_bounds.Y,
-                        std::max(
-                            title_x,
-                            duration_x - 12.0F * scale),
-                        row_bounds.GetBottom()),
+                    title_cell,
                     visual_style::row_font_size_dip * scale,
-                    GpuTextAlignment::leading,
-                    d2d_color(
-                        focused
-                            ? Gdiplus::Color(
-                                  255, 251, 252, 254)
-                            : style_color(
-                                  visual_style::row_primary)));
+                    focused
+                        ? Gdiplus::Color(
+                              255, 251, 252, 254)
+                        : style_color(
+                              visual_style::row_primary),
+                    visual_row,
+                    album->stable_id,
+                    table_interaction::MarqueeItem::track,
+                    mapped.track);
                 wchar_t duration_buffer[32]{};
                 ok &= gpu_scene_resources_.draw_text(
                     track_duration(
@@ -8055,17 +8362,18 @@ private:
                     GpuTextAlignment::leading,
                     d2d_color(main_color));
             }
-            ok &= gpu_scene_resources_.draw_text(
+            ok &= gpu_draw_title_with_marquee(
                 album->album,
-                D2D1::RectF(
+                Gdiplus::RectF(
                     columns.album_x,
                     row_bounds.Y,
-                    columns.album_x +
-                        columns.album_width,
-                    row_bounds.GetBottom()),
+                    columns.album_width,
+                    row_bounds.Height),
                 row_font,
-                GpuTextAlignment::leading,
-                d2d_color(main_color));
+                main_color,
+                visual_row,
+                album->stable_id,
+                table_interaction::MarqueeItem::album);
             if (layout.show_year) {
                 ok &= gpu_scene_resources_.draw_text(
                     album->year.empty()
@@ -8189,6 +8497,10 @@ private:
         if (plan.draw_rows) {
             ok &= gpu_scene_resources_.prepare_text(
                 visual_style::row_font_size_dip * scale,
+                GpuTextAlignment::leading,
+                true);
+            ok &= gpu_scene_resources_.prepare_text(
+                visual_style::row_font_size_dip * scale,
                 GpuTextAlignment::leading);
             ok &= gpu_scene_resources_.prepare_text(
                 visual_style::secondary_font_size_dip * scale,
@@ -8227,6 +8539,7 @@ private:
             ok &= gpu_draw_rows(
                 layout, columns, plan, dirty);
         }
+        ok &= gpu_draw_splitter_grips(layout);
         return ok;
     }
 
@@ -8234,11 +8547,12 @@ private:
         const Layout& layout,
         int width,
         int height,
-        const RECT& invalidated_rect) noexcept {
+        const RECT& invalidated_rect,
+        bool& full_recovery_required) noexcept {
         if (!m_hWnd || width <= 0 || height <= 0) {
             return false;
         }
-        const D2D1_RECT_F dirty = D2D1::RectF(
+        const D2D1_RECT_F requested_dirty = D2D1::RectF(
             static_cast<float>(
                 std::clamp<LONG>(
                     invalidated_rect.left, 0, width)),
@@ -8251,11 +8565,38 @@ private:
             static_cast<float>(
                 std::clamp<LONG>(
                     invalidated_rect.bottom, 0, height)));
-        const Gdiplus::RectF graphics_dirty(
-            dirty.left,
-            dirty.top,
-            std::max(0.0F, dirty.right - dirty.left),
-            std::max(0.0F, dirty.bottom - dirty.top));
+        const Gdiplus::RectF requested_graphics_dirty(
+            requested_dirty.left,
+            requested_dirty.top,
+            std::max(
+                0.0F,
+                requested_dirty.right - requested_dirty.left),
+            std::max(
+                0.0F,
+                requested_dirty.bottom - requested_dirty.top));
+        const auto requested_paint_dirty =
+            paint_rect(requested_graphics_dirty);
+        if (paint_policy::pixel_area(requested_paint_dirty) == 0U) {
+            return true;
+        }
+        if (!gpu_renderer_.prepare_frame_resources(
+                static_cast<UINT>(width),
+                static_cast<UINT>(height))) {
+            return false;
+        }
+        const bool complete_frame_required =
+            gpu_renderer_.prepared_frame_requires_full_redraw(
+                &requested_dirty);
+        full_recovery_required =
+            full_recovery_required || complete_frame_required;
+        const auto effective_paint_dirty =
+            paint_policy::effective_dirty(
+                requested_paint_dirty,
+                paint_rect(layout.client),
+                complete_frame_required);
+        const Gdiplus::RectF graphics_dirty =
+            graphics_rect(effective_paint_dirty);
+        const D2D1_RECT_F dirty = d2d_rect(graphics_dirty);
         const auto plan = paint_policy::plan(
             paint_rect(graphics_dirty),
             paint_rect(layout.stage),
@@ -8263,18 +8604,23 @@ private:
             paint_rect(layout.column_header),
             paint_rect(layout.rows),
             layout.row_height,
-            visible_rows(layout));
+            painted_rows(layout));
         if (plan.dirty_pixels == 0U) {
             return true;
         }
-        const auto media_plan = background_policy::compose(
-            static_cast<std::int32_t>(
-                configuration_.background_source),
-            background_media_.valid(),
-            configuration_.background_tint_percent,
-            configuration_.background_scrim_percent);
+        const auto media_plan = plan.draw_stage
+                                    ? background_policy::compose(
+                                          static_cast<std::int32_t>(
+                                              configuration_.background_source),
+                                          background_media_.valid(),
+                                          configuration_.background_tint_percent,
+                                          configuration_.background_scrim_percent,
+                                          configuration_.glass_strength_percent)
+                                    : background_policy::CompositionPlan{};
+        const bool draw_custom_media =
+            plan.draw_stage && media_plan.draw_custom_raster;
         const auto* media_bitmap =
-            media_plan.draw_custom_raster
+            draw_custom_media
                 ? background_media_.current_bitmap()
                 : nullptr;
         // A replacement may eventually reuse a retired GDI+ allocation at
@@ -8284,6 +8630,7 @@ private:
         // revision; multiplying by an odd 64-bit constant preserves a unique
         // mapping for every frame revision within one source generation.
         const bool video_media =
+            draw_custom_media &&
             background_media_.media_type() ==
             lv::BackgroundMediaType::video;
         const std::uint64_t frame_revision =
@@ -8296,29 +8643,35 @@ private:
                       (frame_revision *
                        0x9E3779B97F4A7C15ULL)
                 : 0U;
-        if (video_media) {
-            if (gpu_last_video_bitmap_ != media_bitmap) {
+        if (plan.draw_stage) {
+            if (video_media) {
+                if (gpu_last_video_bitmap_ != media_bitmap) {
+                    gpu_renderer_.discard_bitmap(
+                        gpu_last_video_bitmap_);
+                    gpu_last_video_bitmap_ = media_bitmap;
+                }
+            } else if (gpu_last_video_bitmap_) {
                 gpu_renderer_.discard_bitmap(
                     gpu_last_video_bitmap_);
-                gpu_last_video_bitmap_ = media_bitmap;
+                gpu_last_video_bitmap_ = nullptr;
             }
-        } else if (gpu_last_video_bitmap_) {
-            gpu_renderer_.discard_bitmap(
-                gpu_last_video_bitmap_);
-            gpu_last_video_bitmap_ = nullptr;
         }
         clear_gpu_artwork_frame();
         if ((plan.draw_stage &&
              !collect_gpu_stage_artwork(layout)) ||
-            !collect_gpu_row_artwork(layout, plan) ||
-            !prepare_gpu_frame_resources(
+            !gpu_exact_album_backdrop_frame_ready(
+                plan.draw_stage,
+                media_plan.draw_album_art) ||
+            !collect_gpu_row_artwork(layout, plan)) {
+            clear_gpu_artwork_frame();
+            return false;
+        }
+        if (!prepare_gpu_frame_resources(
                 layout,
                 plan,
-                width,
-                height,
                 media_bitmap,
                 media_revision,
-                media_plan.draw_custom_raster)) {
+                draw_custom_media)) {
             clear_gpu_artwork_frame();
             return false;
         }
@@ -8332,7 +8685,7 @@ private:
         }
 
         bool media_ok = true;
-        if (media_plan.draw_custom_raster) {
+        if (draw_custom_media) {
             media_ok = media_bitmap != nullptr;
             if (media_bitmap &&
                 layout.stage.Width > 0.0F &&
@@ -8351,7 +8704,10 @@ private:
 
         const bool scene_ok = draw_gpu_native_scene(
             layout, plan, graphics_dirty);
-        const bool presented = gpu_renderer_.end_frame();
+        const bool logical_frame_complete =
+            media_ok && scene_ok;
+        const bool presented =
+            gpu_renderer_.end_frame(logical_frame_complete);
         clear_gpu_artwork_frame();
         if (presented) {
             const auto backend = gpu_renderer_.backend();
@@ -8373,22 +8729,15 @@ private:
                 }
             }
         }
-        return media_ok && scene_ok && presented;
+        return logical_frame_complete && presented;
     }
 
     bool prepare_gpu_frame_resources(
         const Layout& layout,
         const paint_policy::PaintPlan& plan,
-        int width,
-        int height,
         const Gdiplus::Bitmap* media_bitmap,
         std::uint64_t media_revision,
         bool draw_media) noexcept {
-        if (!gpu_renderer_.prepare_frame_resources(
-                static_cast<UINT>(width),
-                static_cast<UINT>(height))) {
-            return false;
-        }
         if (draw_media &&
             (!media_bitmap ||
              !gpu_renderer_.prepare_bitmap(
@@ -8495,6 +8844,12 @@ private:
             async_bridge_->recovery_pending()) {
             drain_async_recovery();
         }
+        if (animation_timer_retry_posted_) {
+            // PostMessage failure falls back to WM_PAINT. The retry itself
+            // may attempt SetTimer only once and never posts another wake.
+            animation_timer_retry_posted_ = false;
+            update_animation_timer(false);
+        }
         const bool replacement_was_pending =
             background_replacement_ != nullptr;
         if (consume_background_notification()) {
@@ -8532,6 +8887,61 @@ private:
                             paint.rcPaint.top)));
             const auto strategy =
                 lv::resource_policy::surface_strategy(width, height);
+            const bool gpu_domain_available_before =
+                gpu_renderer_.backend() !=
+                GpuRenderBackend::unavailable;
+            bool gpu_full_recovery_required = false;
+            bool gpu_presented =
+                strategy !=
+                    lv::resource_policy::SurfaceStrategy::reject &&
+                try_gpu_paint(
+                    layout,
+                    width,
+                    height,
+                    paint.rcPaint,
+                    gpu_full_recovery_required);
+            if (strategy !=
+                    lv::resource_policy::SurfaceStrategy::reject &&
+                !gpu_presented && gpu_domain_available_before &&
+                gpu_renderer_.backend() ==
+                    GpuRenderBackend::unavailable) {
+                RECT original_paint_clip{};
+                const int original_paint_clip_type =
+                    GetClipBox(dc, &original_paint_clip);
+                gpu_full_recovery_required =
+                    gpu_full_recovery_required ||
+                    original_paint_clip_type != SIMPLEREGION ||
+                    paint_policy::
+                        domain_retry_requires_full_recovery(
+                            paint_policy::Rect{
+                                static_cast<double>(
+                                    original_paint_clip.left),
+                                static_cast<double>(
+                                    original_paint_clip.top),
+                                static_cast<double>(
+                                    original_paint_clip.right),
+                                static_cast<double>(
+                                    original_paint_clip.bottom)},
+                            paint_rect(layout.client));
+                const RECT full_client_rect{
+                    0,
+                    0,
+                    static_cast<LONG>(width),
+                    static_cast<LONG>(height)};
+                gpu_presented = try_gpu_paint(
+                    layout,
+                    width,
+                    height,
+                    full_client_rect,
+                    gpu_full_recovery_required);
+            }
+            if (!gpu_presented && gpu_full_recovery_required) {
+                // The current BeginPaint DC is clipped to the original
+                // partial update. Retain its coherent pixels, perform the
+                // normal bounded CPU fallback below, and queue one complete
+                // no-erase recovery paint for the newly created target.
+                safe_invalidate();
+            }
             if (strategy ==
                 lv::resource_policy::SurfaceStrategy::reject) {
                 FillRect(
@@ -8539,15 +8949,9 @@ private:
                     &paint.rcPaint,
                     static_cast<HBRUSH>(
                         GetStockObject(BLACK_BRUSH)));
-            } else if (
-                try_gpu_paint(
-                    layout,
-                    width,
-                    height,
-                    paint.rcPaint)) {
+            } else if (gpu_presented) {
                 // Hardware-first Direct2D composed resident media/covers,
-                // native scene primitives, and DirectWrite text. The staged
-                // GDI+ renderer below remains the complete device fallback.
+                // native scene primitives, and DirectWrite text.
             } else if (
                 strategy ==
                 lv::resource_policy::SurfaceStrategy::buffered) {
@@ -8565,7 +8969,10 @@ private:
                             static_cast<float>(height));
                     }
                     Gdiplus::Graphics scene(back_buffer_.get());
-                    render_scene(scene, layout, dirty);
+                    render_scene(
+                        scene,
+                        layout,
+                        dirty);
                     back_buffer_coherent_ = true;
                     Gdiplus::Graphics screen(dc);
                     screen.SetCompositingMode(
@@ -8580,11 +8987,17 @@ private:
                         Gdiplus::UnitPixel);
                 } else {
                     Gdiplus::Graphics screen(dc);
-                    render_scene(screen, layout, dirty);
+                    render_scene(
+                        screen,
+                        layout,
+                        dirty);
                 }
             } else {
                 Gdiplus::Graphics screen(dc);
-                render_scene(screen, layout, dirty);
+                render_scene(
+                    screen,
+                    layout,
+                    dirty);
             }
         } catch (...) {
             FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(
@@ -8592,8 +9005,12 @@ private:
         }
         EndPaint(&paint);
     }
-
     void on_size(UINT, CSize size) noexcept {
+        cancel_splitter_drag_for_external_state();
+        reset_marquee();
+        splitter_hovered_ = false;
+        splitter_tracking_leave_ = false;
+        splitter_artwork_fallback_active_ = false;
         pending_back_buffer_width_ =
             static_cast<int>(std::max<LONG>(0, size.cx));
         pending_back_buffer_height_ =
@@ -8605,14 +9022,23 @@ private:
                 k_back_buffer_resize_timer,
                 k_back_buffer_resize_ms,
                 nullptr) != 0U;
-        clamp_first_visible(current_layout());
+        const auto resized_layout = current_layout();
+        clamp_first_visible(resized_layout);
+        synchronize_mosaic_window(resized_layout);
         view_generation_ =
             cache_policy::next_generation(view_generation_);
         schedule_artwork_request_update();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
         safe_invalidate();
     }
-
     void on_show_window(BOOL shown, UINT) noexcept {
+        if (!shown) {
+            cancel_splitter_drag_for_external_state();
+            reset_marquee(false, false);
+            marquee_pointer_inside_ = false;
+        }
         if (shown) {
             if (library_rebuild_deferred_) {
                 const bool preserve_startup_delay =
@@ -8650,8 +9076,11 @@ private:
             if (album_art_backdrop_refresh_deferred_ ||
                 album_art_backdrop_selected()) {
                 queue_selected_album_art_backdrop(
-                    current_layout(), true);
+                    current_layout(), true, true);
             }
+            schedule_interaction_commit(
+                interaction::DeferredEffect::
+                    refresh_marquee_owner);
             update_animation_timer();
             safe_invalidate();
         } else {
@@ -8707,6 +9136,7 @@ private:
                 animation_timer_running_ = false;
             }
             animation_timer_interval_ms_ = 0U;
+            animation_timer_retry_posted_ = false;
             raster_pacing::reset(raster_animation_cadence_);
         }
     }
@@ -8716,13 +9146,22 @@ private:
         WPARAM,
         LPARAM,
         BOOL&) noexcept {
+        cancel_splitter_drag_for_external_state();
+        reset_marquee();
+        splitter_hovered_ = false;
+        splitter_tracking_leave_ = false;
         font_cache_.clear();
         wheel_remainder_ = 0;
         stage_wheel_remainder_ = 0;
         artwork_cache_.cancel_all();
+        splitter_artwork_fallback_active_ = false;
+        synchronize_mosaic_window(current_layout());
         view_generation_ =
             cache_policy::next_generation(view_generation_);
         schedule_artwork_request_update();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
         safe_invalidate();
         return 0;
     }
@@ -8868,18 +9307,12 @@ private:
             safe_invalidate();
             return true;
         }
-        if (control && !alt && !shift &&
-            key >= '1' && key <= '5') {
-            configuration_.render_mode =
-                static_cast<lv::RenderMode>(key - '1');
-            render_state_.mode = configuration_.render_mode;
-            render_state_ =
-                mode_state::normalize(
-                    render_state_, projection_count());
-            view_generation_ =
-                cache_policy::next_generation(view_generation_);
-            schedule_artwork_request_update();
-            safe_invalidate();
+        if (control && !alt && !shift && key == '1') {
+            set_render_mode(lv::RenderMode::single_cover);
+            return true;
+        }
+        if (control && !alt && !shift && key == '2') {
+            set_render_mode(lv::RenderMode::mosaic_wall);
             return true;
         }
         if (!search_has_focus_ &&
@@ -9109,25 +9542,7 @@ private:
             }
             if (timer_id == k_animation_timer) {
                 const ULONGLONG now = GetTickCount64();
-                const ULONGLONG elapsed =
-                    now >= animation_last_tick_
-                        ? now - animation_last_tick_
-                        : 0U;
-                animation_last_tick_ = now;
-                const float duration =
-                    static_cast<float>(
-                        std::max(
-                            1,
-                            configuration_.animation_duration_ms));
-                bool stage_changed = false;
                 bool media_changed = false;
-                if (render_state_.transitioning) {
-                    render_state_ = mode_state::advance(
-                        render_state_,
-                        projection_count(),
-                        static_cast<float>(elapsed) / duration);
-                    stage_changed = true;
-                }
                 if (background_animation_active()) {
                     if (!raster_animation_cadence_.active) {
                         (void)start_raster_animation_cadence(now);
@@ -9150,9 +9565,7 @@ private:
                     }
                 }
                 update_animation_timer();
-                if (stage_changed) {
-                    safe_invalidate_rect(current_layout().stage);
-                } else if (media_changed) {
+                if (media_changed) {
                     safe_invalidate_media_rect(
                         current_layout().stage);
                 }
@@ -9178,6 +9591,8 @@ private:
         }
         ScreenToClient(&point);
         const auto layout = current_layout();
+        marquee_pointer_inside_ = true;
+        marquee_pointer_position_ = point;
         if (contains(layout.stage, point)) {
             const int accumulated =
                 std::clamp(
@@ -9222,6 +9637,7 @@ private:
         wheel_remainder_ = wheel.remainder;
         if (wheel.first_row != first_visible_row_) {
             first_visible_row_ = wheel.first_row;
+            reset_marquee(false);
             // Keep a coherent keyboard/mouse focus inside the newly visible
             // window. This prevents the highlight from disappearing while
             // the wheel moves the virtual viewport and makes the next
@@ -9259,7 +9675,9 @@ private:
                 cache_policy::next_generation(view_generation_);
             schedule_interaction_commit(
                 interaction::DeferredEffect::
-                    repaint_row_viewport);
+                    repaint_row_viewport |
+                interaction::DeferredEffect::
+                    refresh_marquee_owner);
             schedule_navigation_settled_commit(
                 interaction::DeferredEffect::
                     refresh_artwork_requests);
@@ -9289,294 +9707,446 @@ private:
             projection_count() == 0U) {
             return lv::no_album;
         }
-        const float scale = dpi_scale(m_hWnd);
-        const auto hit = [point](
-                             const Gdiplus::RectF& bounds) noexcept {
-            return bounds.Width > 0.0f &&
-                   bounds.Height > 0.0f &&
-                   contains(bounds, point);
-        };
+        if (configuration_.render_mode ==
+                lv::RenderMode::mosaic_wall) {
+            return mosaic_plan(layout).hit_row(
+                static_cast<float>(point.x),
+                static_cast<float>(point.y));
+        }
+        return contains(single_cover_bounds(layout), point)
+                   ? selected_row_
+                   : lv::no_album;
+    }
 
-        switch (configuration_.render_mode) {
-        case lv::RenderMode::single_cover: {
-            const float size = std::max(
-                0.0f,
-                std::min(
-                    layout.stage.Width - 40.0f * scale,
-                    layout.stage.Height - 24.0f * scale));
-            const Gdiplus::RectF cover(
-                layout.stage.X +
-                    (layout.stage.Width - size) * 0.5f,
-                visual_style::artwork_content_y(
-                    lv::RenderMode::single_cover,
-                    layout.stage.Y,
-                    layout.stage.Height,
-                    size,
-                    dpi_percent(m_hWnd)),
-                size,
-                size);
-            return hit(cover) ? selected_row_ : lv::no_album;
+    bool splitter_contains(
+        const Layout& layout,
+        CPoint point) const noexcept {
+        const auto bounds =
+            layout_policy::splitter_hit_rect(layout.policy);
+        return layout_policy::contains(
+            bounds, point.x, point.y);
+    }
+
+    bool toolbar_splitter_contains(
+        const Layout& layout,
+        CPoint point) const noexcept {
+        const auto bounds =
+            layout_policy::toolbar_splitter_hit_rect(
+                layout.policy);
+        return layout_policy::contains(
+            bounds, point.x, point.y);
+    }
+
+    void invalidate_splitter(
+        const Layout& layout) noexcept {
+        const auto bounds =
+            layout_policy::splitter_hit_rect(layout.policy);
+        safe_invalidate_rect(Gdiplus::RectF(
+            static_cast<float>(bounds.x),
+            static_cast<float>(bounds.y),
+            static_cast<float>(bounds.width),
+            static_cast<float>(bounds.height)));
+    }
+
+
+    layout_policy::ColumnSeparatorHit column_separator_at(
+        const Layout& layout,
+        CPoint point) const noexcept {
+        return layout_policy::column_separator_hit(
+            layout.policy, point.x, point.y);
+    }
+
+    static bool same_column_separator(
+        const layout_policy::ColumnSeparatorHit& left,
+        const layout_policy::ColumnSeparatorHit& right) noexcept {
+        return left.hit == right.hit &&
+               left.left == right.left &&
+               left.right == right.right &&
+               left.boundary_x == right.boundary_x;
+    }
+
+    void invalidate_column_header(
+        const Layout& layout) noexcept {
+        safe_invalidate_rect(layout.column_header);
+    }
+
+    void update_marquee_hover(
+        CPoint point,
+        const Layout&) noexcept {
+        marquee_pointer_inside_ = true;
+        marquee_pointer_position_ = point;
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
+    }
+
+    void track_splitter_leave() noexcept {
+        if (!m_hWnd || splitter_tracking_leave_) {
+            return;
         }
-        case lv::RenderMode::cover_flow: {
-            const float available_height = std::max(
-                0.0f, layout.stage.Height);
-            const float center_size = std::max(
-                0.0f,
-                std::min(
-                    available_height - 18.0f * scale,
-                    layout.stage.Width * 0.46f));
-            const float spacing = std::max(
-                34.0f * scale, center_size * 0.56f);
-            const float center_x =
-                layout.stage.X + layout.stage.Width * 0.5f;
-            const float content_y =
-                visual_style::artwork_content_y(
-                    lv::RenderMode::cover_flow,
-                    layout.stage.Y,
-                    available_height,
-                    center_size,
-                    dpi_percent(m_hWnd));
-            const float progress = std::clamp(
-                render_state_.transition_progress, 0.0f, 1.0f);
-            const float eased =
-                progress * progress * (3.0f - 2.0f * progress);
-            const float direction =
-                render_state_.direction ==
-                        mode_state::NavigationDirection::next
-                    ? 1.0f
-                    : (render_state_.direction ==
-                               mode_state::NavigationDirection::previous
-                           ? -1.0f
-                           : 0.0f);
-            const float transition_offset =
-                direction * (1.0f - eased);
-            constexpr std::array<int, 7> reverse_paint_order{
-                0, 1, -1, 2, -2, 3, -3};
-            for (const int offset : reverse_paint_order) {
-                const auto row = offset_row(selected_row_, offset);
-                if (row == lv::no_album) {
-                    continue;
-                }
-                const float position =
-                    static_cast<float>(offset) + transition_offset;
-                const float distance = std::abs(position);
-                const float size =
-                    center_size *
-                    std::max(0.42f, 1.0f - distance * 0.15f);
-                const Gdiplus::RectF bounds(
-                    center_x + position * spacing - size * 0.5f,
-                    content_y +
-                        distance * 7.0f * scale,
-                    size,
-                    size);
-                if (hit(bounds)) {
-                    return row;
-                }
-            }
-            return lv::no_album;
+        TRACKMOUSEEVENT tracking{
+            sizeof(tracking), TME_LEAVE, m_hWnd, 0U};
+        splitter_tracking_leave_ =
+            ::TrackMouseEvent(&tracking) != FALSE;
+    }
+
+    void cancel_splitter_drag_for_external_state() noexcept {
+        const bool had_drag =
+            splitter_dragging_ ||
+            toolbar_splitter_dragging_ ||
+            column_dragging_;
+        splitter_dragging_ = false;
+        splitter_preview_percent_ =
+            configuration_.artwork_region_percent;
+        toolbar_splitter_dragging_ = false;
+        toolbar_splitter_preview_height_dip_ =
+            configuration_.search_toolbar_height_dip;
+        column_dragging_ = false;
+        column_drag_preview_profile_ =
+            configuration_.table_column_width_profile;
+        column_drag_start_profile_ =
+            configuration_.table_column_width_profile;
+        column_drag_left_ = layout_policy::ColumnId::none;
+        column_drag_right_ = layout_policy::ColumnId::none;
+        column_separator_hover_ = {};
+        splitter_hovered_ = false;
+        splitter_tracking_leave_ = false;
+        splitter_artwork_fallback_active_ = false;
+        if (had_drag && GetCapture() == m_hWnd) {
+            ReleaseCapture();
         }
-        case lv::RenderMode::binder_flip: {
-            const auto page_hit =
-                [&](std::size_t page_start,
-                    float x_offset) noexcept -> std::size_t {
-                const float page_height = std::max(
-                    0.0f,
-                    layout.stage.Height - 18.0f * scale);
-                const float page_width = std::min(
-                    layout.stage.Width - 34.0f * scale,
-                    page_height * 1.42f);
-                const Gdiplus::RectF page(
-                    layout.stage.X +
-                        (layout.stage.Width - page_width) * 0.5f +
-                        x_offset,
-                    visual_style::artwork_content_y(
-                        lv::RenderMode::binder_flip,
-                        layout.stage.Y,
-                        layout.stage.Height,
-                        page_height,
-                        dpi_percent(m_hWnd)),
-                    page_width,
-                    page_height);
-                const float gutter = 12.0f * scale;
-                const float cover_size = std::max(
-                    0.0f,
-                    std::min(
-                        (page.Width - gutter * 3.0f) * 0.5f,
-                        (page.Height - gutter * 3.0f) * 0.5f));
-                for (std::size_t item = 0U; item < 4U; ++item) {
-                    const auto row = page_start + item;
-                    if (row >= projection_count()) {
-                        continue;
-                    }
-                    const float column =
-                        static_cast<float>(item % 2U);
-                    const float line =
-                        static_cast<float>(item / 2U);
-                    const Gdiplus::RectF pocket(
-                        page.X + gutter +
-                            column * (cover_size + gutter),
-                        page.Y + gutter +
-                            line * (cover_size + gutter),
-                        cover_size,
-                        cover_size);
-                    if (hit(pocket)) {
-                        return row;
-                    }
-                }
-                return lv::no_album;
-            };
-            const auto current_page =
-                (selected_row_ / 4U) * 4U;
-            if (!render_state_.transitioning) {
-                return page_hit(current_page, 0.0f);
-            }
-            const auto previous_page =
-                render_state_.transition_from == lv::no_album
-                    ? current_page
-                    : (render_state_.transition_from / 4U) * 4U;
-            if (previous_page == current_page) {
-                return page_hit(current_page, 0.0f);
-            }
-            const float progress = std::clamp(
-                render_state_.transition_progress, 0.0f, 1.0f);
-            const float eased =
-                progress * progress * (3.0f - 2.0f * progress);
-            const float direction =
-                current_page > previous_page ? 1.0f : -1.0f;
-            // The incoming page is drawn last and therefore wins overlaps.
-            const auto incoming = page_hit(
-                current_page,
-                direction * (1.0f - eased) *
-                    layout.stage.Width);
-            return incoming != lv::no_album
-                       ? incoming
-                       : page_hit(
-                             previous_page,
-                             -direction * eased *
-                                 layout.stage.Width);
+        if (had_drag && m_hWnd) {
+            safe_invalidate();
         }
-        case lv::RenderMode::shelf: {
-            const float cover_size = std::max(
-                0.0f,
-                std::min(
-                    layout.stage.Height - 24.0f * scale,
-                    layout.stage.Width * 0.25f));
-            const float spacing = cover_size * 0.58f;
-            const float center_x =
-                layout.stage.X + layout.stage.Width * 0.5f;
-            const float shelf_y =
-                visual_style::artwork_content_y(
-                    lv::RenderMode::shelf,
-                    layout.stage.Y,
-                    layout.stage.Height,
-                    cover_size,
-                    dpi_percent(m_hWnd)) +
-                cover_size;
-            const float direction =
-                render_state_.direction ==
-                        mode_state::NavigationDirection::next
-                    ? 1.0f
-                    : (render_state_.direction ==
-                               mode_state::NavigationDirection::previous
-                           ? -1.0f
-                           : 0.0f);
-            const float transition =
-                direction *
-                (1.0f - render_state_.transition_progress);
-            constexpr std::array<int, 9> reverse_paint_order{
-                0, 1, -1, 2, -2, 3, -3, 4, -4};
-            for (const int offset : reverse_paint_order) {
-                const auto row = offset_row(selected_row_, offset);
-                if (row == lv::no_album) {
-                    continue;
-                }
-                const float position =
-                    static_cast<float>(offset) + transition;
-                const float distance = std::abs(position);
-                const float size =
-                    cover_size *
-                    std::max(0.62f, 1.0f - distance * 0.07f);
-                const Gdiplus::RectF bounds(
-                    center_x + position * spacing - size * 0.5f,
-                    shelf_y - size,
-                    size,
-                    size);
-                if (hit(bounds)) {
-                    return row;
-                }
-            }
-            return lv::no_album;
+    }
+
+    void finish_column_drag(
+        bool commit,
+        bool release_capture = true) noexcept {
+        if (!column_dragging_) {
+            return;
         }
-        case lv::RenderMode::mosaic_wall: {
-            const Gdiplus::RectF area(
-                layout.stage.X + 10.0f * scale,
-                visual_style::artwork_content_y(
-                    lv::RenderMode::mosaic_wall,
-                    layout.stage.Y,
-                    layout.stage.Height,
-                    std::max(
-                        0.0f,
-                        layout.stage.Height - 16.0f * scale),
-                    dpi_percent(m_hWnd)),
-                std::max(
-                    0.0f,
-                    layout.stage.Width - 20.0f * scale),
-                std::max(
-                    0.0f,
-                    layout.stage.Height - 16.0f * scale));
-            const int columns = std::clamp(
-                static_cast<int>(
-                    area.Width /
-                    std::max(
-                        76.0f * scale,
-                        area.Height * 0.32f)),
-                2,
-                8);
-            const int lines = std::clamp(
-                static_cast<int>(
-                    area.Height /
-                    std::max(
-                        62.0f * scale,
-                        area.Width / columns)),
-                1,
-                4);
-            const float gap = 6.0f * scale;
-            const float cell = std::max(
-                0.0f,
-                std::min(
-                    (area.Width - gap * (columns - 1)) /
-                        static_cast<float>(columns),
-                    (area.Height - gap * (lines - 1)) /
-                        static_cast<float>(lines)));
-            const std::size_t count =
-                static_cast<std::size_t>(columns * lines);
-            const std::size_t half = count / 2U;
-            const std::size_t start =
-                selected_row_ > half ? selected_row_ - half : 0U;
-            for (std::size_t item = 0U; item < count; ++item) {
-                const auto row = start + item;
-                if (row >= projection_count()) {
-                    break;
-                }
-                const int column =
+        const auto normalized =
+            table_interaction::normalize_width_profile(
+                column_drag_preview_profile_);
+        const bool changed =
+            normalized !=
+            configuration_.table_column_width_profile;
+        column_dragging_ = false;
+        if (commit) {
+            configuration_.table_column_width_profile =
+                normalized;
+            configuration_.normalize();
+        } else {
+            column_drag_preview_profile_ =
+                configuration_.table_column_width_profile;
+        }
+        column_drag_left_ = layout_policy::ColumnId::none;
+        column_drag_right_ = layout_policy::ColumnId::none;
+        column_separator_hover_ = {};
+        splitter_tracking_leave_ = false;
+        if (release_capture && GetCapture() == m_hWnd) {
+            ReleaseCapture();
+        }
+        reset_marquee(true, false);
+        if (changed || !commit) {
+            const auto layout = current_layout();
+            safe_invalidate_rect(layout.column_header);
+            safe_invalidate_rect(layout.rows);
+        }
+        update_animation_timer();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
+    }
+
+    void finish_splitter_drag(
+        bool commit,
+        bool release_capture = true) noexcept {
+        if (!splitter_dragging_) {
+            return;
+        }
+        const bool changed =
+            splitter_preview_percent_ !=
+            configuration_.artwork_region_percent;
+        splitter_dragging_ = false;
+        if (commit) {
+            configuration_.artwork_region_percent =
+                splitter_preview_percent_;
+        } else {
+            splitter_preview_percent_ =
+                configuration_.artwork_region_percent;
+        }
+        if (release_capture && GetCapture() == m_hWnd) {
+            ReleaseCapture();
+        }
+        splitter_hovered_ = false;
+        splitter_tracking_leave_ = false;
+        splitter_artwork_fallback_active_ =
+            commit && changed;
+        const auto layout = current_layout();
+        if (splitter_artwork_fallback_active_ &&
+            selected_row_ != lv::no_album) {
+            const auto current_key = artwork_key_for_row(
+                selected_row_, layout, 0U);
+            const auto previous_key = artwork_key_for_row(
+                selected_row_,
+                splitter_committed_layout_,
+                0U);
+            if (current_key == previous_key ||
+                artwork_cache_.get(current_key).is_valid()) {
+                splitter_artwork_fallback_active_ = false;
+            }
+        }
+        synchronize_mosaic_window(layout);
+        if (commit && changed) {
+            view_generation_ =
+                cache_policy::next_generation(view_generation_);
+            schedule_artwork_request_update();
+        }
+        safe_invalidate();
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
+    }
+
+    void finish_toolbar_splitter_drag(
+        bool commit,
+        bool release_capture = true) noexcept {
+        if (!toolbar_splitter_dragging_) {
+            return;
+        }
+        const bool changed =
+            toolbar_splitter_preview_height_dip_ !=
+            configuration_.search_toolbar_height_dip;
+        toolbar_splitter_dragging_ = false;
+        if (commit) {
+            configuration_.search_toolbar_height_dip =
+                toolbar_splitter_preview_height_dip_;
+            configuration_.normalize();
+        } else {
+            toolbar_splitter_preview_height_dip_ =
+                configuration_.search_toolbar_height_dip;
+        }
+        if (release_capture && GetCapture() == m_hWnd) {
+            ReleaseCapture();
+        }
+        splitter_tracking_leave_ = false;
+        const auto layout = current_layout();
+        if (commit && changed) {
+            clamp_first_visible(layout);
+            reveal_selected(layout);
+            view_generation_ =
+                cache_policy::next_generation(view_generation_);
+            schedule_artwork_request_update();
+        }
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
+        safe_invalidate_rect(layout.browser);
+    }
+
+    void on_mouse_move(UINT, CPoint point) noexcept {
+        if (in_layout_edit_mode()) {
+            return;
+        }
+        marquee_pointer_inside_ = true;
+        marquee_pointer_position_ = point;
+        if (column_dragging_) {
+            const auto preview =
+                layout_policy::preview_column_resize(
+                    column_drag_committed_layout_.policy,
+                    column_drag_start_profile_,
+                    column_drag_left_,
+                    column_drag_right_,
                     static_cast<int>(
-                        item % static_cast<std::size_t>(columns));
-                const int line =
-                    static_cast<int>(
-                        item / static_cast<std::size_t>(columns));
-                const Gdiplus::RectF bounds(
-                    area.X + column * (cell + gap),
-                    area.Y + line * (cell + gap),
-                    cell,
-                    cell);
-                if (hit(bounds)) {
-                    return row;
-                }
+                        static_cast<std::int64_t>(point.x) -
+                        column_drag_start_x_));
+            if (preview.valid &&
+                preview.profile !=
+                    column_drag_preview_profile_) {
+                column_drag_preview_profile_ =
+                    preview.profile;
+                schedule_interaction_commit(
+                    interaction::DeferredEffect::
+                        repaint_table);
             }
-            return lv::no_album;
+            return;
         }
+        if (splitter_dragging_) {
+            const auto requested =
+                layout_policy::shifted_artwork_percent(
+                    splitter_drag_start_percent_,
+                    static_cast<std::int64_t>(point.y) -
+                        splitter_drag_start_y_,
+                    splitter_committed_layout_.
+                        policy.client.height);
+            if (requested != splitter_preview_percent_) {
+                splitter_preview_percent_ = requested;
+                synchronize_mosaic_window(current_layout());
+                schedule_interaction_commit(
+                    interaction::DeferredEffect::
+                        repaint_full_layout);
+            }
+            return;
         }
-        return lv::no_album;
+        if (toolbar_splitter_dragging_) {
+            const auto requested =
+                layout_policy::shifted_toolbar_height_dip(
+                    toolbar_splitter_drag_start_height_dip_,
+                    static_cast<std::int64_t>(point.y) -
+                        toolbar_splitter_drag_start_y_,
+                    toolbar_splitter_committed_layout_.
+                        policy.dpi_percent);
+            if (requested !=
+                toolbar_splitter_preview_height_dip_) {
+                toolbar_splitter_preview_height_dip_ =
+                    requested;
+                schedule_interaction_commit(
+                    interaction::DeferredEffect::
+                        repaint_toolbar |
+                    interaction::DeferredEffect::
+                        repaint_row_viewport);
+            }
+            return;
+        }
+        const auto layout = current_layout();
+        const bool hovered =
+            splitter_contains(layout, point);
+        const auto column_hover =
+            column_separator_at(layout, point);
+        track_splitter_leave();
+        if (hovered != splitter_hovered_) {
+            splitter_hovered_ = hovered;
+            invalidate_splitter(layout);
+        }
+        if (!same_column_separator(
+                column_hover, column_separator_hover_)) {
+            column_separator_hover_ = column_hover;
+            invalidate_column_header(layout);
+        }
+        update_marquee_hover(point, layout);
+    }
+
+    void on_mouse_leave() noexcept {
+        splitter_tracking_leave_ = false;
+        if (splitter_dragging_ ||
+            toolbar_splitter_dragging_ ||
+            column_dragging_) {
+            return;
+        }
+        const auto layout = current_layout();
+        marquee_pointer_inside_ = false;
+        schedule_interaction_commit(
+            interaction::DeferredEffect::
+                refresh_marquee_owner);
+        if (column_separator_hover_.hit) {
+            column_separator_hover_ = {};
+            invalidate_column_header(layout);
+        }
+        if (splitter_hovered_) {
+            splitter_hovered_ = false;
+            invalidate_splitter(layout);
+        }
+    }
+
+    void on_left_button_up(UINT, CPoint point) noexcept {
+        if (column_dragging_) {
+            const auto preview =
+                layout_policy::preview_column_resize(
+                    column_drag_committed_layout_.policy,
+                    column_drag_start_profile_,
+                    column_drag_left_,
+                    column_drag_right_,
+                    static_cast<int>(
+                        static_cast<std::int64_t>(point.x) -
+                        column_drag_start_x_));
+            if (preview.valid) {
+                column_drag_preview_profile_ =
+                    preview.profile;
+            }
+            finish_column_drag(true);
+            return;
+        }
+        if (splitter_dragging_) {
+            const auto requested =
+                layout_policy::shifted_artwork_percent(
+                    splitter_drag_start_percent_,
+                    static_cast<std::int64_t>(point.y) -
+                        splitter_drag_start_y_,
+                    splitter_committed_layout_.
+                        policy.client.height);
+            splitter_preview_percent_ = requested;
+            finish_splitter_drag(true);
+            return;
+        }
+        if (toolbar_splitter_dragging_) {
+            const auto requested =
+                layout_policy::shifted_toolbar_height_dip(
+                    toolbar_splitter_drag_start_height_dip_,
+                    static_cast<std::int64_t>(point.y) -
+                        toolbar_splitter_drag_start_y_,
+                    toolbar_splitter_committed_layout_.
+                        policy.dpi_percent);
+            toolbar_splitter_preview_height_dip_ =
+                requested;
+            finish_toolbar_splitter_drag(true);
+            return;
+        }
+        SetMsgHandled(FALSE);
+    }
+
+    void on_capture_changed(HWND) noexcept {
+        if (column_dragging_) {
+            finish_column_drag(true, false);
+        } else if (splitter_dragging_) {
+            finish_splitter_drag(true, false);
+        } else if (toolbar_splitter_dragging_) {
+            finish_toolbar_splitter_drag(true, false);
+        }
+    }
+
+    BOOL on_set_cursor(
+        CWindow,
+        UINT hit_test,
+        UINT) noexcept {
+        if (in_layout_edit_mode() || hit_test != HTCLIENT) {
+            SetMsgHandled(FALSE);
+            return FALSE;
+        }
+        bool over_column_separator = column_dragging_;
+        if (!over_column_separator) {
+            CPoint point{};
+            if (GetCursorPos(&point)) {
+                ScreenToClient(&point);
+                over_column_separator =
+                    column_separator_at(
+                        current_layout(), point).hit;
+            }
+        }
+        if (over_column_separator) {
+            SetCursor(LoadCursor(nullptr, IDC_SIZEWE));
+            return TRUE;
+        }
+        bool over_splitter =
+            splitter_dragging_ ||
+            toolbar_splitter_dragging_;
+        if (!over_splitter) {
+            CPoint point{};
+            if (GetCursorPos(&point)) {
+                ScreenToClient(&point);
+                const auto layout = current_layout();
+                over_splitter =
+                    splitter_contains(layout, point) ||
+                    toolbar_splitter_contains(layout, point);
+            }
+        }
+        if (!over_splitter) {
+            SetMsgHandled(FALSE);
+            return FALSE;
+        }
+        SetCursor(LoadCursor(nullptr, IDC_SIZENS));
+        return TRUE;
     }
 
     void on_left_button_down(UINT, CPoint point) noexcept {
@@ -9585,6 +10155,72 @@ private:
             return;
         }
         const auto layout = current_layout();
+        const auto column_separator =
+            column_separator_at(layout, point);
+        if (column_separator.hit) {
+            reset_marquee();
+            column_drag_committed_layout_ = layout;
+            column_drag_start_x_ = point.x;
+            column_drag_start_profile_ =
+                configuration_.table_column_width_profile;
+            column_drag_preview_profile_ =
+                column_drag_start_profile_;
+            column_drag_left_ = column_separator.left;
+            column_drag_right_ = column_separator.right;
+            column_separator_hover_ = column_separator;
+            column_dragging_ = true;
+            track_splitter_leave();
+            SetCapture();
+            if (GetCapture() != m_hWnd) {
+                column_dragging_ = false;
+                column_drag_left_ =
+                    layout_policy::ColumnId::none;
+                column_drag_right_ =
+                    layout_policy::ColumnId::none;
+                column_separator_hover_ = {};
+            }
+            invalidate_column_header(layout);
+            return;
+        }
+        if (splitter_contains(layout, point)) {
+            reset_marquee();
+            splitter_committed_layout_ = layout;
+            splitter_drag_start_y_ = point.y;
+            splitter_drag_start_percent_ =
+                configuration_.artwork_region_percent;
+            splitter_preview_percent_ =
+                splitter_drag_start_percent_;
+            splitter_artwork_fallback_active_ = true;
+            splitter_dragging_ = true;
+            splitter_hovered_ = true;
+            track_splitter_leave();
+            SetCapture();
+            if (GetCapture() != m_hWnd) {
+                splitter_dragging_ = false;
+                splitter_hovered_ = false;
+                splitter_artwork_fallback_active_ = false;
+            }
+            invalidate_splitter(layout);
+            return;
+        }
+        if (toolbar_splitter_contains(layout, point)) {
+            reset_marquee();
+            toolbar_splitter_committed_layout_ = layout;
+            toolbar_splitter_drag_start_y_ = point.y;
+            toolbar_splitter_drag_start_height_dip_ =
+                configuration_.search_toolbar_height_dip;
+            toolbar_splitter_preview_height_dip_ =
+                toolbar_splitter_drag_start_height_dip_;
+            toolbar_splitter_dragging_ = true;
+            track_splitter_leave();
+            SetCapture();
+            if (GetCapture() != m_hWnd) {
+                toolbar_splitter_dragging_ = false;
+                toolbar_splitter_preview_height_dip_ =
+                    configuration_.search_toolbar_height_dip;
+            }
+            return;
+        }
         if (contains(layout.search, point)) {
             search_has_focus_ = focused;
             safe_invalidate();
@@ -9638,6 +10274,11 @@ private:
         }
         request_focus();
         const auto layout = current_layout();
+        if (splitter_contains(layout, point) ||
+            toolbar_splitter_contains(layout, point) ||
+            column_separator_at(layout, point).hit) {
+            return;
+        }
         const auto hit_row = row_from_point(point, layout);
         if (hit_row.kind == drilldown::RowKind::track) {
             if (focus_expanded_track(
@@ -9655,7 +10296,6 @@ private:
             play_selected_album();
         }
     }
-
     void set_render_mode(lv::RenderMode mode) noexcept {
         mode = lv::configuration_policy::normalize_render_mode(
             static_cast<std::int32_t>(mode));
@@ -9664,10 +10304,20 @@ private:
         }
         configuration_.render_mode = mode;
         configuration_.normalize();
+        if (mode != lv::RenderMode::single_cover) {
+            clear_coherent_single_cover();
+        }
+
         render_state_.mode = mode;
         render_state_ =
             mode_state::normalize(
                 render_state_, projection_count());
+        mosaic_window_first_ = lv::no_album;
+        const auto layout = current_layout();
+        synchronize_mosaic_window(layout);
+        if (mode == lv::RenderMode::single_cover) {
+            (void)adopt_selected_cover_if_resident(layout);
+        }
         apply_menu_effects(
             menu_policy::full_layout_and_artwork);
     }
@@ -9747,9 +10397,18 @@ private:
             menu_policy::artwork_table_gap_dip;
         constexpr auto& percentage_values =
             menu_policy::percentage;
+        constexpr auto& cover_size_values =
+            menu_policy::single_cover_size_percent;
+        constexpr auto& border_weight_values =
+            menu_policy::border_weight;
+        constexpr auto& shadow_depth_values =
+            menu_policy::shadow_depth;
+        constexpr auto& border_tone_values =
+            menu_policy::border_tone;
+        constexpr auto& marquee_values =
+            menu_policy::marquee_hover_delay_ms;
 
         HMENU menu = CreatePopupMenu();
-        HMENU media_menu = CreatePopupMenu();
         HMENU browse_menu = CreatePopupMenu();
         HMENU modes = CreatePopupMenu();
         HMENU views = CreatePopupMenu();
@@ -9757,7 +10416,13 @@ private:
         HMENU follow = CreatePopupMenu();
         HMENU appearance_menu = CreatePopupMenu();
         HMENU columns_menu = CreatePopupMenu();
+        HMENU marquee_menu = CreatePopupMenu();
         HMENU sizes_menu = CreatePopupMenu();
+        HMENU cover_size_menu = CreatePopupMenu();
+        HMENU artwork_frame_menu = CreatePopupMenu();
+        HMENU border_weight_menu = CreatePopupMenu();
+        HMENU shadow_depth_menu = CreatePopupMenu();
+        HMENU border_tone_menu = CreatePopupMenu();
         HMENU background_menu = CreatePopupMenu();
         HMENU background_source_menu = CreatePopupMenu();
         HMENU row_menu = CreatePopupMenu();
@@ -9766,12 +10431,11 @@ private:
         HMENU tint_menu = CreatePopupMenu();
         HMENU scrim_menu = CreatePopupMenu();
         HMENU album_art_blur_menu = CreatePopupMenu();
-        HMENU album_art_opacity_menu = CreatePopupMenu();
+        HMENU glass_menu = CreatePopupMenu();
         HMENU diagnostics_menu = CreatePopupMenu();
         HMENU maintenance_menu = CreatePopupMenu();
-        const std::array<HMENU, 21> created_menus{
+        const std::array<HMENU, 26> created_menus{
             menu,
-            media_menu,
             browse_menu,
             modes,
             views,
@@ -9779,7 +10443,13 @@ private:
             follow,
             appearance_menu,
             columns_menu,
+            marquee_menu,
             sizes_menu,
+            cover_size_menu,
+            artwork_frame_menu,
+            border_weight_menu,
+            shadow_depth_menu,
+            border_tone_menu,
             background_menu,
             background_source_menu,
             row_menu,
@@ -9788,7 +10458,7 @@ private:
             tint_menu,
             scrim_menu,
             album_art_blur_menu,
-            album_art_opacity_menu,
+            glass_menu,
             diagnostics_menu,
             maintenance_menu};
         if (std::any_of(
@@ -9813,49 +10483,26 @@ private:
             context_track
                 ? L"Add selected track to playback queue"
                 : L"Add selected album to playback queue");
-        AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenu(
-            media_menu,
+            menu,
             context_target_available ? MF_STRING : MF_GRAYED,
             command_id(Command::play),
             context_track
-                ? L"Play selected track"
+                ? L"Play selected album from this track"
                 : L"Play selected album");
-        AppendMenu(media_menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenu(
-            media_menu,
-            context_target_available ? MF_STRING : MF_GRAYED,
-            command_id(Command::native_actions),
-            L"More foobar2000 actions...");
+        AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenu(
             menu,
-            MF_POPUP,
-            reinterpret_cast<UINT_PTR>(media_menu),
-            L"Media");
+            context_target_available ? MF_STRING : MF_GRAYED,
+            command_id(Command::native_actions),
+            L"foobar2000 actions...");
+        AppendMenu(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenu(
             modes,
             checked(configuration_.render_mode ==
                     lv::RenderMode::single_cover),
-            command_id(Command::spotlight),
-            L"Spotlight");
-        AppendMenu(
-            modes,
-            checked(configuration_.render_mode ==
-                    lv::RenderMode::binder_flip),
-            command_id(Command::binder),
-            L"CD Binder Flip");
-        AppendMenu(
-            modes,
-            checked(configuration_.render_mode ==
-                    lv::RenderMode::cover_flow),
-            command_id(Command::flow),
-            L"Cover Flow");
-        AppendMenu(
-            modes,
-            checked(configuration_.render_mode ==
-                    lv::RenderMode::shelf),
-            command_id(Command::shelf),
-            L"Collector Shelf");
+            command_id(Command::single_cover),
+            L"Single Cover");
         AppendMenu(
             modes,
             checked(configuration_.render_mode ==
@@ -9864,12 +10511,12 @@ private:
             L"Mosaic Wall");
         CheckMenuRadioItem(
             modes,
-            command_id(Command::spotlight),
+            command_id(Command::single_cover),
             command_id(Command::mosaic),
-            command_id(menu_policy::offset_command(
-                Command::spotlight,
-                static_cast<std::size_t>(
-                    configuration_.render_mode))),
+            configuration_.render_mode ==
+                    lv::RenderMode::mosaic_wall
+                ? command_id(Command::mosaic)
+                : command_id(Command::single_cover),
             MF_BYCOMMAND);
         AppendMenu(
             appearance_menu,
@@ -10035,6 +10682,93 @@ private:
                     }
                 }
             };
+        const auto append_named_radio_menu =
+            [&checked, &command_id](
+                HMENU target,
+                Command base,
+                const auto& values,
+                const auto current,
+                const auto& labels) {
+                if (values.size() != labels.size()) {
+                    return;
+                }
+                for (std::size_t index = 0U;
+                     index < values.size();
+                     ++index) {
+                    AppendMenu(
+                        target,
+                        checked(current == values[index]),
+                        command_id(menu_policy::offset_command(
+                            base, index)),
+                        labels[index]);
+                }
+                const auto found = std::find(
+                    values.begin(), values.end(), current);
+                if (found != values.end()) {
+                    const auto index = static_cast<std::size_t>(
+                        std::distance(values.begin(), found));
+                    CheckMenuRadioItem(
+                        target,
+                        command_id(base),
+                        command_id(menu_policy::offset_command(
+                            base, values.size() - 1U)),
+                        command_id(menu_policy::offset_command(
+                            base, index)),
+                        MF_BYCOMMAND);
+                }
+            };
+        const std::array<const wchar_t*, 7> cover_size_labels{{
+            L"Smallest (40%)",
+            L"Extra small (50%)",
+            L"Small (60%)",
+            L"Medium (70%)",
+            L"Large (80%)",
+            L"Extra large (90%)",
+            L"Maximum (100%)"}};
+        const std::array<const wchar_t*, 7> border_weight_labels{{
+            L"Off",
+            L"Minimal",
+            L"Fine",
+            L"Defined",
+            L"Bold",
+            L"Heavy",
+            L"Maximum"}};
+        const std::array<const wchar_t*, 6> shadow_depth_labels{{
+            L"Off",
+            L"Soft",
+            L"Balanced",
+            L"Strong",
+            L"Deep",
+            L"Maximum"}};
+        const std::array<const wchar_t*, 4> border_tone_labels{{
+            L"Album accent",
+            L"Adaptive contrast",
+            L"Bright neutral",
+            L"Dark neutral"}};
+        append_named_radio_menu(
+            cover_size_menu,
+            Command::single_cover_size_value_base,
+            cover_size_values,
+            configuration_.single_cover_size_percent,
+            cover_size_labels);
+        append_named_radio_menu(
+            border_weight_menu,
+            Command::border_weight_value_base,
+            border_weight_values,
+            configuration_.artwork_border_weight,
+            border_weight_labels);
+        append_named_radio_menu(
+            shadow_depth_menu,
+            Command::shadow_depth_value_base,
+            shadow_depth_values,
+            configuration_.artwork_shadow_depth,
+            shadow_depth_labels);
+        append_named_radio_menu(
+            border_tone_menu,
+            Command::border_tone_value_base,
+            border_tone_values,
+            configuration_.artwork_border_tone,
+            border_tone_labels);
         append_numeric_menu(
             row_menu,
             Command::row_value_base,
@@ -10053,13 +10787,23 @@ private:
             gap_values,
             configuration_.artwork_table_gap_dip,
             L" DIP");
+        append_numeric_menu(
+            marquee_menu,
+            Command::marquee_hover_delay_value_base,
+            marquee_values,
+            configuration_.marquee_hover_delay_ms,
+            L" ms");
         const auto row_label =
             L"Row height (" +
             std::to_wstring(configuration_.row_height_dip) + L" DIP)";
         const auto artwork_label =
-            L"Artwork height (" +
+            L"Artwork area height (" +
             std::to_wstring(
                 configuration_.artwork_region_percent) + L"%)";
+        const auto cover_size_label =
+            L"Album cover size (" +
+            std::to_wstring(
+                configuration_.single_cover_size_percent) + L"%)";
         const auto gap_label =
             L"Artwork-to-list spacing (" +
             std::to_wstring(
@@ -10076,6 +10820,15 @@ private:
             artwork_label.c_str());
         AppendMenu(
             sizes_menu,
+            MF_POPUP |
+                (configuration_.render_mode ==
+                         lv::RenderMode::single_cover
+                     ? 0U
+                     : MF_GRAYED),
+            reinterpret_cast<UINT_PTR>(cover_size_menu),
+            cover_size_label.c_str());
+        AppendMenu(
+            sizes_menu,
             MF_POPUP,
             reinterpret_cast<UINT_PTR>(gap_menu),
             gap_label.c_str());
@@ -10087,14 +10840,34 @@ private:
         AppendMenu(
             appearance_menu,
             MF_POPUP,
-            reinterpret_cast<UINT_PTR>(sizes_menu),
-            L"Layout and density");
-        AppendMenu(appearance_menu, MF_SEPARATOR, 0, nullptr);
+            reinterpret_cast<UINT_PTR>(marquee_menu),
+            L"Title scroll delay");
         AppendMenu(
             appearance_menu,
-            checked(configuration_.animation_enabled),
-            command_id(Command::animation),
-            L"Smooth cover transitions");
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(sizes_menu),
+            L"Layout and density");
+        AppendMenu(
+            artwork_frame_menu,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(border_weight_menu),
+            L"Border weight");
+        AppendMenu(
+            artwork_frame_menu,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(shadow_depth_menu),
+            L"Cast shadow");
+        AppendMenu(
+            artwork_frame_menu,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(border_tone_menu),
+            L"Border tone");
+        AppendMenu(
+            appearance_menu,
+            MF_POPUP,
+            reinterpret_cast<UINT_PTR>(artwork_frame_menu),
+            L"Artwork frame");
+
         AppendMenu(
             menu,
             MF_POPUP,
@@ -10106,38 +10879,28 @@ private:
             has_custom_background &&
             configuration_.background_source ==
                 background_policy::SourceMode::custom_raster;
-        const bool album_material_active =
-            configuration_.background_source ==
-                background_policy::SourceMode::album_material;
         const bool album_art_background_active =
             album_art_backdrop_selected();
         const bool custom_motion_available =
             background_motion_available();
         AppendMenu(
             background_source_menu,
-            checked(album_material_active),
-            command_id(Command::background_album),
-            L"Derived colour field");
-        AppendMenu(
-            background_source_menu,
             checked(album_art_background_active),
             command_id(Command::background_artwork),
-            L"Album artwork backdrop");
+            L"Album artwork");
         AppendMenu(
             background_source_menu,
             checked(custom_background_active) |
                 (has_custom_background ? 0U : MF_GRAYED),
             command_id(Command::background_custom),
-            L"Custom media");
+            L"Custom image or video");
         CheckMenuRadioItem(
             background_source_menu,
-            command_id(Command::background_album),
+            command_id(Command::background_artwork),
             command_id(Command::background_custom),
-            album_material_active
-                ? command_id(Command::background_album)
-                : album_art_background_active
-                      ? command_id(Command::background_artwork)
-                      : command_id(Command::background_custom),
+            custom_background_active
+                ? command_id(Command::background_custom)
+                : command_id(Command::background_artwork),
             MF_BYCOMMAND);
         AppendMenu(
             background_source_menu,
@@ -10164,20 +10927,40 @@ private:
             percentage_values,
             configuration_.album_art_blur_percent,
             L"%");
+        ModifyMenuW(
+            album_art_blur_menu,
+            command_id(Command::album_art_blur_value_base),
+            MF_BYCOMMAND |
+                checked(
+                    configuration_.album_art_blur_percent == 0),
+            command_id(Command::album_art_blur_value_base),
+            L"No blur / full detail (0%)");
+        const auto complete_blur_command =
+            menu_policy::offset_command(
+                Command::album_art_blur_value_base,
+                percentage_values.size() - 1U);
+        ModifyMenuW(
+            album_art_blur_menu,
+            command_id(complete_blur_command),
+            MF_BYCOMMAND |
+                checked(
+                    configuration_.album_art_blur_percent == 100),
+            command_id(complete_blur_command),
+            L"Complete blur / no detail (100%)");
         append_numeric_menu(
-            album_art_opacity_menu,
-            Command::album_art_opacity_value_base,
+            glass_menu,
+            Command::glass_value_base,
             percentage_values,
-            configuration_.album_art_opacity_percent,
+            configuration_.glass_strength_percent,
             L"%");
         const auto album_art_blur_label =
             L"Artwork blur (" +
             std::to_wstring(
                 configuration_.album_art_blur_percent) + L"%)";
-        const auto album_art_opacity_label =
-            L"Artwork opacity (" +
+        const auto glass_label =
+            L"Glass strength (" +
             std::to_wstring(
-                configuration_.album_art_opacity_percent) + L"%)";
+                configuration_.glass_strength_percent) + L"%)";
         AppendMenu(
             background_menu,
             MF_POPUP |
@@ -10192,9 +10975,8 @@ private:
                 (album_art_background_active
                      ? 0U
                      : MF_GRAYED),
-            reinterpret_cast<UINT_PTR>(
-                album_art_opacity_menu),
-            album_art_opacity_label.c_str());
+            reinterpret_cast<UINT_PTR>(glass_menu),
+            glass_label.c_str());
         AppendMenu(background_menu, MF_SEPARATOR, 0, nullptr);
         append_numeric_menu(
             tint_menu,
@@ -10209,7 +10991,7 @@ private:
             configuration_.background_scrim_percent,
             L"%");
         const auto tint_label =
-            L"Album tint (" +
+            L"Tint (" +
             std::to_wstring(
                 configuration_.background_tint_percent) + L"%)";
         const auto scrim_label =
@@ -10223,7 +11005,10 @@ private:
             tint_label.c_str());
         AppendMenu(
             background_menu,
-            MF_POPUP,
+            MF_POPUP |
+                (custom_background_active
+                     ? 0U
+                     : MF_GRAYED),
             reinterpret_cast<UINT_PTR>(scrim_menu),
             scrim_label.c_str());
         AppendMenu(background_menu, MF_SEPARATOR, 0, nullptr);
@@ -10238,7 +11023,8 @@ private:
         AppendMenu(
             background_menu,
             configuration_.background_source ==
-                        background_policy::SourceMode::album_material &&
+                        background_policy::SourceMode::
+                            album_art_backdrop &&
                     configuration_.background_path_utf8.empty() &&
                     configuration_.background_tint_percent ==
                         lv::configuration_policy::
@@ -10249,9 +11035,9 @@ private:
                     configuration_.album_art_blur_percent ==
                         lv::configuration_policy::
                             album_art_blur_percent.fallback &&
-                    configuration_.album_art_opacity_percent ==
+                    configuration_.glass_strength_percent ==
                         lv::configuration_policy::
-                            album_art_opacity_percent.fallback &&
+                            glass_strength_percent.fallback &&
                     !configuration_.background_reduced_motion
                 ? MF_GRAYED
                 : MF_STRING,
@@ -10372,6 +11158,88 @@ private:
             apply_menu_effects(effects);
             return;
         }
+        if (menu_policy::is_marquee_hover_delay_command(command)) {
+            const auto requested =
+                marquee_values[menu_policy::command_index(
+                    command,
+                    Command::marquee_hover_delay_value_base)];
+            const auto effects = menu_policy::if_changed(
+                configuration_.marquee_hover_delay_ms != requested,
+                menu_policy::marquee_timing);
+            if (menu_policy::empty(effects)) {
+                return;
+            }
+            configuration_.marquee_hover_delay_ms =
+                requested;
+            configuration_.normalize();
+            apply_menu_effects(effects);
+            return;
+        }
+        if (menu_policy::is_single_cover_size_command(command)) {
+            const auto requested =
+                cover_size_values[menu_policy::command_index(
+                    command,
+                    Command::single_cover_size_value_base)];
+            if (configuration_.single_cover_size_percent ==
+                requested) {
+                return;
+            }
+            configuration_.single_cover_size_percent = requested;
+            configuration_.normalize();
+            if (configuration_.render_mode ==
+                lv::RenderMode::single_cover) {
+                apply_menu_effects(menu_policy::stage_only);
+            }
+            return;
+        }
+        if (menu_policy::is_border_weight_command(command)) {
+            const auto requested =
+                border_weight_values[menu_policy::command_index(
+                    command,
+                    Command::border_weight_value_base)];
+            const auto effects = menu_policy::if_changed(
+                configuration_.artwork_border_weight != requested,
+                menu_policy::stage_only);
+            if (menu_policy::empty(effects)) {
+                return;
+            }
+            configuration_.artwork_border_weight = requested;
+            configuration_.normalize();
+            apply_menu_effects(effects);
+            return;
+        }
+        if (menu_policy::is_shadow_depth_command(command)) {
+            const auto requested =
+                shadow_depth_values[menu_policy::command_index(
+                    command,
+                    Command::shadow_depth_value_base)];
+            const auto effects = menu_policy::if_changed(
+                configuration_.artwork_shadow_depth != requested,
+                menu_policy::stage_only);
+            if (menu_policy::empty(effects)) {
+                return;
+            }
+            configuration_.artwork_shadow_depth = requested;
+            configuration_.normalize();
+            apply_menu_effects(effects);
+            return;
+        }
+        if (menu_policy::is_border_tone_command(command)) {
+            const auto requested =
+                border_tone_values[menu_policy::command_index(
+                    command,
+                    Command::border_tone_value_base)];
+            const auto effects = menu_policy::if_changed(
+                configuration_.artwork_border_tone != requested,
+                menu_policy::stage_only);
+            if (menu_policy::empty(effects)) {
+                return;
+            }
+            configuration_.artwork_border_tone = requested;
+            configuration_.normalize();
+            apply_menu_effects(effects);
+            return;
+        }
         if (menu_policy::is_tint_command(command)) {
             const auto requested =
                 percentage_values[
@@ -10424,13 +11292,13 @@ private:
             configuration_.normalize();
             album_art_backdrop_runtime_.cancel();
             album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = true;
+            album_art_backdrop_refresh_deferred_ = false;
             queue_selected_album_art_backdrop(
-                current_layout(), true);
+                current_layout(), false, true);
             apply_menu_effects(effects);
             return;
         }
-        if (menu_policy::is_album_art_opacity_command(command)) {
+        if (menu_policy::is_glass_command(command)) {
             if (!album_art_backdrop_selected()) {
                 return;
             }
@@ -10438,20 +11306,19 @@ private:
                 percentage_values[
                     menu_policy::command_index(
                         command,
-                        Command::album_art_opacity_value_base)];
+                        Command::glass_value_base)];
             const auto effects = menu_policy::if_changed(
-                configuration_.album_art_opacity_percent !=
+                configuration_.glass_strength_percent !=
                     requested,
                 menu_policy::stage_only);
             if (menu_policy::empty(effects)) {
                 return;
             }
-            configuration_.album_art_opacity_percent = requested;
+            configuration_.glass_strength_percent = requested;
             configuration_.normalize();
             apply_menu_effects(effects);
             return;
         }
-
         if (command == Command::background_choose) {
             (void)choose_background_media();
             return;
@@ -10464,14 +11331,11 @@ private:
         case Command::enqueue:
             (void)enqueue_context_target(context_target);
             return;
-        case Command::spotlight:
-        case Command::binder:
-        case Command::flow:
-        case Command::shelf:
+        case Command::single_cover:
+            set_render_mode(lv::RenderMode::single_cover);
+            return;
         case Command::mosaic:
-            set_render_mode(static_cast<lv::RenderMode>(
-                menu_policy::command_index(
-                    command, Command::spotlight)));
+            set_render_mode(lv::RenderMode::mosaic_wall);
             return;
         case Command::view_artist_album_year:
         case Command::view_folder:
@@ -10544,30 +11408,10 @@ private:
             configuration_.normalize();
             apply_menu_effects(menu_policy::table_only);
             return;
-        case Command::animation:
-            configuration_.animation_enabled =
-                !configuration_.animation_enabled;
-            configuration_.normalize();
-            apply_menu_effects(menu_policy::stage_motion);
-            return;
         case Command::wrap:
             configuration_.wrap_cover_navigation =
                 !configuration_.wrap_cover_navigation;
             configuration_.normalize();
-            return;
-        case Command::background_album:
-            if (album_material_active) {
-                return;
-            }
-            configuration_.background_source =
-                background_policy::SourceMode::album_material;
-            configuration_.normalize();
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = false;
-            invalidate_background_requests();
-            clear_background_media_async();
-            apply_menu_effects(menu_policy::stage_motion);
             return;
         case Command::background_artwork:
             if (album_art_background_active) {
@@ -10578,11 +11422,9 @@ private:
             configuration_.normalize();
             invalidate_background_requests();
             clear_background_media_async();
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = true;
+            revoke_album_art_backdrop_source_authority();
             queue_selected_album_art_backdrop(
-                current_layout(), true);
+                current_layout(), true, true);
             apply_menu_effects(menu_policy::stage_motion);
             return;
         case Command::background_custom:
@@ -10598,9 +11440,14 @@ private:
             apply_menu_effects(menu_policy::stage_motion);
             return;
         case Command::background_reset: {
+            const bool source_changed =
+                configuration_.background_source !=
+                background_policy::SourceMode::
+                    album_art_backdrop;
             const bool changed =
                 configuration_.background_source !=
-                    background_policy::SourceMode::album_material ||
+                    background_policy::SourceMode::
+                        album_art_backdrop ||
                 !configuration_.background_path_utf8.empty() ||
                 configuration_.background_tint_percent !=
                     lv::configuration_policy::
@@ -10612,14 +11459,15 @@ private:
                 configuration_.album_art_blur_percent !=
                     lv::configuration_policy::
                         album_art_blur_percent.fallback ||
-                configuration_.album_art_opacity_percent !=
+                configuration_.glass_strength_percent !=
                     lv::configuration_policy::
-                        album_art_opacity_percent.fallback;
+                        glass_strength_percent.fallback;
             if (!changed) {
                 return;
             }
             configuration_.background_source =
-                background_policy::SourceMode::album_material;
+                background_policy::SourceMode::
+                    album_art_backdrop;
             configuration_.background_path_utf8.clear();
             configuration_.background_tint_percent =
                 lv::configuration_policy::
@@ -10631,15 +11479,20 @@ private:
             configuration_.album_art_blur_percent =
                 lv::configuration_policy::
                     album_art_blur_percent.fallback;
-            configuration_.album_art_opacity_percent =
+            configuration_.glass_strength_percent =
                 lv::configuration_policy::
-                    album_art_opacity_percent.fallback;
+                    glass_strength_percent.fallback;
             configuration_.normalize();
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = false;
             invalidate_background_requests();
             clear_background_media_async();
+            if (source_changed) {
+                revoke_album_art_backdrop_source_authority();
+            } else {
+                cancel_album_art_backdrop_preparation();
+                album_art_backdrop_refresh_deferred_ = false;
+            }
+            queue_selected_album_art_backdrop(
+                current_layout(), source_changed, true);
             apply_menu_effects(menu_policy::stage_motion);
             return;
         }
@@ -10654,9 +11507,8 @@ private:
         case Command::reset:
             configuration_ = {};
             configuration_.normalize();
-            album_art_backdrop_runtime_.cancel();
-            album_art_backdrop_request_identity_ = {};
-            album_art_backdrop_refresh_deferred_ = false;
+            clear_coherent_single_cover();
+            revoke_album_art_backdrop_source_authority();
             console_diagnostics_policy_.reset();
             invalidate_background_requests();
             clear_background_media_async();
@@ -10667,6 +11519,8 @@ private:
             render_state_.mode = configuration_.render_mode;
             render_state_ = mode_state::normalize(
                 render_state_, projection_count());
+            mosaic_window_first_ = lv::no_album;
+            synchronize_mosaic_window(current_layout());
             apply_artwork_budget();
             request_current_projection_rebuild(false);
             apply_menu_effects({
@@ -10700,6 +11554,9 @@ private:
     mode_state::State render_state_;
     drilldown::State drilldown_state_;
     StagePalette palette_;
+    fb2k::imageRef coherent_single_cover_image_;
+    stage_artwork::OwnerKey coherent_single_cover_owner_{};
+    std::uint64_t coherent_single_cover_revision_ = 0U;
     metadb_handle_ptr shared_selection_track_;
     metadb_handle_ptr playback_track_;
     ui_selection_holder::ptr selection_holder_;
@@ -10732,6 +11589,17 @@ private:
         album_art_backdrop_target_library_generation_ = 0U;
     std::uint64_t album_art_backdrop_target_token_ = 0U;
     std::uint64_t album_art_backdrop_source_token_ = 0U;
+    fb2k::memBlockRef album_art_backdrop_encoded_owner_;
+    AlbumArtBackdropPixelOwner album_art_backdrop_pixel_owner_;
+    fb2k::imageRef album_art_backdrop_direct_owner_;
+    album_backdrop::Key album_art_backdrop_owner_identity_{};
+    album_backdrop::Key
+        album_art_backdrop_encoded_failure_identity_{};
+    album_backdrop::Key
+        album_art_backdrop_pixel_failure_identity_{};
+    bool album_art_backdrop_pixel_capture_allowed_ = false;
+    // True only while effective visibility defers exact replacement work.
+    // A visible cache miss never authorizes stale backdrop presentation.
     bool album_art_backdrop_refresh_deferred_ = false;
     std::wstring search_text_;
     interaction::SearchAnchor search_anchor_{};
@@ -10740,21 +11608,52 @@ private:
         pending_selection_handoff_effects_{};
     interaction::SettledEffectAccumulator
         pending_navigation_settled_effects_{};
-    interaction::NavigationAnimationGate
-        navigation_animation_gate_{};
     std::size_t selected_row_ = lv::no_album;
     std::size_t first_visible_row_ = 0U;
+    std::size_t mosaic_window_first_ = lv::no_album;
+    Layout splitter_committed_layout_{};
+    Layout toolbar_splitter_committed_layout_{};
+    Layout column_drag_committed_layout_{};
+    table_interaction::MarqueeState marquee_state_{};
+    table_interaction::MarqueePlan marquee_plan_{};
+    CPoint marquee_pointer_position_{};
+    bool marquee_pointer_inside_ = false;
+    layout_policy::ColumnSeparatorHit
+        column_separator_hover_{};
+    layout_policy::ColumnId column_drag_left_ =
+        layout_policy::ColumnId::none;
+    layout_policy::ColumnId column_drag_right_ =
+        layout_policy::ColumnId::none;
+    int column_drag_start_x_ = 0;
+    std::uint64_t column_drag_start_profile_ =
+        table_interaction::automatic_width_profile;
+    std::uint64_t column_drag_preview_profile_ =
+        table_interaction::automatic_width_profile;
+    int toolbar_splitter_drag_start_y_ = 0;
+    int toolbar_splitter_drag_start_height_dip_ =
+        lv::configuration_policy::
+            search_toolbar_height_dip.fallback;
+    int toolbar_splitter_preview_height_dip_ =
+        lv::configuration_policy::
+            search_toolbar_height_dip.fallback;
+    int splitter_drag_start_y_ = 0;
+    int splitter_drag_start_percent_ =
+        lv::configuration_policy::
+            artwork_region_percent.fallback;
+    int splitter_preview_percent_ =
+        lv::configuration_policy::
+            artwork_region_percent.fallback;
     std::size_t playing_runtime_index_ = lv::no_album;
     std::uint64_t requested_library_generation_ = 0U;
     std::uint64_t requested_projection_generation_ = 0U;
     std::uint64_t requested_background_generation_ = 0U;
     std::uint64_t view_generation_ = 1U;
-    ULONGLONG animation_last_tick_ = 0U;
     raster_pacing::State raster_animation_cadence_{};
     int wheel_remainder_ = 0;
     int stage_wheel_remainder_ = 0;
     UINT animation_timer_interval_ms_ = 0U;
     bool library_job_running_ = false;
+    bool library_refresh_unavailable_ = false;
     bool rebuild_after_job_ = false;
     bool library_debounce_armed_ = false;
     bool library_startup_debounce_armed_ = false;
@@ -10772,7 +11671,14 @@ private:
     bool search_select_all_ = false;
     bool search_anchor_active_ = false;
     bool publishing_selection_ = false;
+    bool column_dragging_ = false;
+    bool splitter_dragging_ = false;
+    bool splitter_hovered_ = false;
+    bool toolbar_splitter_dragging_ = false;
+    bool splitter_tracking_leave_ = false;
+    bool splitter_artwork_fallback_active_ = false;
     bool animation_timer_running_ = false;
+    bool animation_timer_retry_posted_ = false;
     diagnostics::ConsoleDiagnosticsPolicy
         console_diagnostics_policy_;
 

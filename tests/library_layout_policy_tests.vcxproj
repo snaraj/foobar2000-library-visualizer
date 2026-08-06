@@ -49,8 +49,10 @@
   <ItemGroup>
     <ClCompile Include="library_layout_policy_tests.cpp" />
     <ClInclude Include="..\src\shared\library_layout_policy.h" />
+    <ClInclude Include="..\src\shared\library_menu_policy.h" />
     <ClInclude Include="..\src\shared\library_drilldown_policy.h" />
     <ClInclude Include="..\src\shared\library_visual_style.h" />
+    <ClInclude Include="..\src\shared\library_mosaic_policy.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

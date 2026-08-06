@@ -103,9 +103,18 @@ gate. It:
 
 `.github/workflows/release.yml` is separate and runs only for `v0.x.y` tags. It
 validates the tag against `DECLARE_COMPONENT_VERSION`, rebuilds and audits from
-the tagged source, and gives only that job `contents: write`. The runner's
-GitHub CLI creates or updates a prerelease containing exactly the audited
-`.fb2k-component` and `SHA256SUMS.txt`.
+the tagged source, and gives only that job the release, identity-token, and
+attestation permissions it needs. Before publication, GitHub records a build
+provenance attestation for the audited `.fb2k-component` and
+`SHA256SUMS.txt`. The runner's GitHub CLI creates a prerelease containing
+exactly those two files. If the workflow is rerun after that release exists, it
+downloads both assets and performs a byte-for-byte SHA-256 comparison.
+Identical assets are a no-op; a missing, extra, or different asset fails closed
+and requires a new patch tag. Published assets are never clobbered.
+
+Release assets are not Authenticode-signed until the project has an approved
+code-signing identity and protected signing service. Do not add an exportable
+certificate or private key to the repository or Actions secrets.
 
 Neither workflow installs into foobar2000 or contacts lyric or metadata
 providers. Keep live-provider, 4K/DPI, animation, resize, rapid-skip, and menu
@@ -124,7 +133,8 @@ upstream release.
 3. merge only after CI succeeds;
 4. tag the exact commit as the matching `v0.x.y` and push the tag;
 5. confirm the tag workflow rebuilt and audited the package and attached the
-   `.fb2k-component` and `SHA256SUMS.txt` to the GitHub Release.
+   `.fb2k-component` and `SHA256SUMS.txt` to the GitHub Release, then verify the
+   GitHub provenance attestation for both assets.
 
 Do not upload the SDK/WTL trees or other local build output as release assets.
 Do not move a tag after publication; publish a new patch version instead.

@@ -37,7 +37,7 @@ public:
 
     // Decoder-heavy classification and raster preparation. Call this only on
     // the bounded background preparation lane; the returned object contains
-    // a fully decoded raster or a signature-authoritative video path.
+    // a fully decoded raster or its still-open exact video file authority.
     static Preparation prepare_file(
         const std::wstring& path) noexcept;
 
@@ -107,7 +107,7 @@ private:
 
 struct BackgroundRasterCache::Preparation final {
     BackgroundMediaType type = BackgroundMediaType::unsupported;
-    std::wstring path;
+    StableMediaFileRef file;
     std::unique_ptr<BackgroundRasterCache> raster;
     bool prepared = false;
 

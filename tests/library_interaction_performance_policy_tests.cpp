@@ -1,6 +1,8 @@
 #include "../src/shared/async_delivery_policy.h"
 #include "../src/shared/artwork_frame_style.h"
 #include "../src/shared/library_interaction_performance_policy.h"
+#include "../src/shared/library_table_interaction_policy.h"
+#include "../src/shared/library_stage_artwork_policy.h"
 #include "../src/shared/library_paint_policy.h"
 #include "../src/shared/raster_animation_pacing_policy.h"
 #include "../src/shared/render_mode_state.h"
@@ -13,11 +15,16 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 namespace policy =
     samuel::library_visualizer::interaction_performance_policy;
 namespace frame_style =
     samuel::library_visualizer::artwork_frame_style;
+namespace stage_artwork =
+    samuel::library_visualizer::stage_artwork_policy;
+namespace table_policy =
+    samuel::library_visualizer::table_interaction_policy;
 namespace paint_policy =
     samuel::library_visualizer::paint_policy;
 namespace delivery_policy =
@@ -134,13 +141,262 @@ void test_effect_accumulator() {
         "cancellation drops staged nonessential work");
 }
 
+void test_marquee_owner_refresh_coalescing() {
+    policy::EffectAccumulator pending;
+    constexpr std::size_t selection_transitions = 100U;
+    std::size_t timer_arms = 0U;
+    for (std::size_t transition = 0U;
+         transition < selection_transitions;
+         ++transition) {
+        if (pending.note(
+                policy::DeferredEffect::refresh_marquee_owner)) {
+            ++timer_arms;
+        }
+    }
+
+    expect(
+        timer_arms == 1U && pending.timer_armed(),
+        "one hundred highlight changes arm one non-restarting marquee-owner refresh");
+    const auto batch = pending.consume();
+    expect(
+        batch.revision == selection_transitions &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_marquee_owner) &&
+            batch.dirty_rows.empty(),
+        "the single coalesced frame preserves the latest marquee-owner refresh without per-row accumulation");
+    expect(
+        !policy::has_effect(
+            batch.effects,
+            policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_palette) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_artwork_requests) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::request_selected_artwork),
+        "marquee ownership coalescing schedules no host, palette, or artwork work");
+}
+
+void test_splitter_repaint_coalescing() {
+    policy::EffectAccumulator pending;
+    constexpr std::size_t pointer_updates = 1000U;
+    std::size_t arm_requests = 0U;
+    for (std::size_t update = 0U;
+         update < pointer_updates;
+         ++update) {
+        if (pending.note(
+                policy::DeferredEffect::repaint_full_layout)) {
+            ++arm_requests;
+        }
+    }
+
+    expect(
+        arm_requests == 1U && pending.timer_armed(),
+        "one thousand splitter moves arm one non-restarting frame timer");
+    const auto batch = pending.consume();
+    expect(
+        batch.revision == pointer_updates &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_full_layout),
+        "the frame batch observes every move and keeps one full-layout repaint");
+    expect(
+        !policy::has_effect(
+            batch.effects,
+            policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_palette) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_artwork_requests) &&
+            batch.dirty_rows.empty(),
+        "splitter repaint batching schedules no host, palette, artwork, or row work");
+    expect(
+        !pending.timer_armed() && pending.consume().empty(),
+        "consuming the splitter frame permits the next frame to arm normally");
+}
+
+void test_toolbar_splitter_repaint_coalescing() {
+    policy::EffectAccumulator pending;
+    constexpr auto browser_preview_effects =
+        policy::DeferredEffect::repaint_toolbar |
+        policy::DeferredEffect::repaint_row_viewport;
+    constexpr std::size_t pointer_updates = 1000U;
+    std::size_t arm_requests = 0U;
+    for (std::size_t update = 0U;
+         update < pointer_updates;
+         ++update) {
+        if (pending.note(browser_preview_effects)) {
+            ++arm_requests;
+        }
+    }
+
+    expect(
+        arm_requests == 1U && pending.timer_armed(),
+        "one thousand search splitter moves arm one non-restarting frame timer");
+    const auto batch = pending.consume();
+    expect(
+        batch.revision == pointer_updates &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_toolbar) &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_row_viewport) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_full_layout) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_stage),
+        "search splitter preview repaints only the toolbar and virtual-row viewport");
+    expect(
+        !policy::has_effect(
+            batch.effects,
+            policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_palette) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_artwork_requests) &&
+            batch.dirty_rows.empty(),
+        "search splitter preview schedules no host, palette, artwork, or per-row work");
+    expect(
+        !pending.timer_armed() && pending.consume().empty(),
+        "consuming the search splitter frame permits the next frame to arm normally");
+}
+
+void test_column_resize_repaint_coalescing() {
+    policy::EffectAccumulator pending;
+    constexpr auto table_preview =
+        policy::DeferredEffect::repaint_table;
+    constexpr std::size_t pointer_updates = 1000U;
+    std::size_t arm_requests = 0U;
+    for (std::size_t update = 0U;
+         update < pointer_updates;
+         ++update) {
+        if (pending.note(table_preview)) {
+            ++arm_requests;
+        }
+    }
+
+    const auto batch = pending.consume();
+    expect(
+        arm_requests == 1U &&
+            batch.revision == pointer_updates &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_table),
+        "one thousand column moves coalesce into one table-only frame");
+    expect(
+        !policy::has_effect(
+            batch.effects,
+            policy::DeferredEffect::repaint_full_layout) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_stage) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::repaint_toolbar) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_palette) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_artwork_requests) &&
+            batch.dirty_rows.empty(),
+        "column previews schedule no stage, toolbar, host, palette, artwork, or per-row work");
+}
+
+void test_column_resize_bidirectional_and_bounded() {
+    const table_policy::Visibility visibility{{
+        true, true, true, true, true}};
+    table_policy::Widths starting;
+    starting.pixels = {{96, 340, 588, 96, 80}};
+    starting.total_px = 1200;
+
+    const auto narrower_artist =
+        table_policy::resize_adjacent(
+            table_policy::automatic_width_profile,
+            starting,
+            100,
+            visibility,
+            table_policy::Column::artist,
+            table_policy::Column::album,
+            -40);
+    const auto wider_artist =
+        table_policy::resize_adjacent(
+            table_policy::automatic_width_profile,
+            starting,
+            100,
+            visibility,
+            table_policy::Column::artist,
+            table_policy::Column::album,
+            40);
+    expect(
+        narrower_artist.valid && narrower_artist.changed &&
+            narrower_artist.widths.pixels[1] <
+                starting.pixels[1] &&
+            narrower_artist.widths.pixels[2] >
+                starting.pixels[2],
+        "legacy automatic Artist/Album divider moves left despite packed-weight saturation");
+    expect(
+        wider_artist.valid && wider_artist.changed &&
+            wider_artist.widths.pixels[1] >
+                starting.pixels[1] &&
+            wider_artist.widths.pixels[2] <
+                starting.pixels[2],
+        "legacy automatic Artist/Album divider moves right without cumulative rounding");
+
+    const auto minimum_artist =
+        table_policy::resize_adjacent(
+            table_policy::automatic_width_profile,
+            starting,
+            100,
+            visibility,
+            table_policy::Column::artist,
+            table_policy::Column::album,
+            -1000000);
+    const auto minimum_album =
+        table_policy::resize_adjacent(
+            table_policy::automatic_width_profile,
+            starting,
+            100,
+            visibility,
+            table_policy::Column::artist,
+            table_policy::Column::album,
+            1000000);
+    expect(
+        minimum_artist.widths.pixels[1] >=
+                table_policy::minimum_column_width_dip[1] &&
+            minimum_artist.widths.pixels[2] >
+                starting.pixels[2],
+        "huge left drag clamps Artist at its DPI minimum");
+    expect(
+        minimum_album.widths.pixels[2] >=
+                table_policy::minimum_column_width_dip[2] &&
+            minimum_album.widths.pixels[1] >
+                starting.pixels[1],
+        "huge right drag clamps Album at its DPI minimum");
+}
+
 void test_settled_effect_accumulator() {
     policy::SettledEffectAccumulator pending;
     policy::HandoffEffectAccumulator handoff;
     constexpr auto effects =
         policy::DeferredEffect::publish_selection |
         policy::DeferredEffect::refresh_palette |
-        policy::DeferredEffect::refresh_artwork_requests;
+        policy::DeferredEffect::refresh_artwork_requests |
+        policy::DeferredEffect::request_selected_artwork;
 
     for (std::size_t index = 0U; index < 20U; ++index) {
         expect(
@@ -160,6 +416,9 @@ void test_settled_effect_accumulator() {
             !policy::has_effect(
                 batch.effects,
                 policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::request_selected_artwork) &&
             policy::has_effect(
                 batch.effects,
                 policy::DeferredEffect::refresh_palette) &&
@@ -172,11 +431,58 @@ void test_settled_effect_accumulator() {
             policy::has_effect(
                 handoff_batch.effects,
                 policy::DeferredEffect::publish_selection) &&
+            policy::has_effect(
+                handoff_batch.effects,
+                policy::DeferredEffect::request_selected_artwork) &&
             !handoff.pending(),
         "the fixed deadline publishes only the latest complete selection");
     expect(
         !pending.pending() && pending.consume().empty(),
         "one settled commit consumes the complete burst");
+}
+
+void test_selected_artwork_fixed_cadence() {
+    policy::HandoffEffectAccumulator pending;
+    constexpr auto selected_request =
+        policy::DeferredEffect::request_selected_artwork;
+
+    expect(
+        pending.note(selected_request),
+        "a selected-only cover request arms the fixed handoff timer");
+    expect(
+        !pending.note(policy::DeferredEffect::repaint_stage) &&
+            pending.revision() == 1U,
+        "unrelated frame work cannot enter or revise the fixed handoff");
+    expect(
+        !pending.note(
+            selected_request |
+            policy::DeferredEffect::publish_selection),
+        "repeated navigation merges into the armed fixed deadline");
+
+    const auto batch = pending.consume();
+    expect(
+        batch.revision == 2U &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::request_selected_artwork) &&
+            policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::publish_selection) &&
+            !policy::has_effect(
+                batch.effects,
+                policy::DeferredEffect::refresh_artwork_requests),
+        "the fixed handoff carries only latest selection publication and one selected-cover request");
+    expect(
+        !pending.pending() && pending.consume().empty(),
+        "consuming the fixed handoff permits the next cadence window");
+
+    expect(
+        pending.note(selected_request),
+        "a later selected-cover request can arm a new fixed window");
+    pending.cancel();
+    expect(
+        !pending.pending() && pending.consume().empty(),
+        "cancelling the handoff drops the retained selected-cover effect");
 }
 
 void test_async_delivery_recovery_mailbox() {
@@ -310,6 +616,9 @@ void test_selection_burst_does_not_drop_input() {
     constexpr std::size_t commit_stride = 8U;
     constexpr auto frame_effects =
         policy::DeferredEffect::repaint_rows;
+    constexpr auto fixed_effects =
+        policy::DeferredEffect::publish_selection |
+        policy::DeferredEffect::request_selected_artwork;
     constexpr auto heavy_effects =
         policy::DeferredEffect::refresh_palette |
         policy::DeferredEffect::refresh_artwork_requests;
@@ -321,6 +630,7 @@ void test_selection_burst_does_not_drop_input() {
     std::size_t timer_arms = 0U;
     std::size_t commits = 0U;
     std::size_t publication_calls = 0U;
+    std::size_t selected_artwork_requests = 0U;
     std::size_t palette_calls = 0U;
     std::size_t artwork_recalculations = 0U;
 
@@ -330,8 +640,7 @@ void test_selection_burst_does_not_drop_input() {
         if (pending.note(frame_effects, previous, selection)) {
             ++timer_arms;
         }
-        (void)handoff.note(
-            policy::DeferredEffect::publish_selection);
+        (void)handoff.note(fixed_effects);
         (void)settled.note(heavy_effects);
         if ((index + 1U) % commit_stride == 0U) {
             const auto batch = pending.consume();
@@ -343,10 +652,19 @@ void test_selection_burst_does_not_drop_input() {
                                          publish_selection)
                                      ? 1U
                                      : 0U;
+            selected_artwork_requests += policy::has_effect(
+                                             handoff_batch.effects,
+                                             policy::DeferredEffect::
+                                                 request_selected_artwork)
+                                             ? 1U
+                                             : 0U;
             expect(
                 !policy::has_effect(
                     batch.effects,
-                    policy::DeferredEffect::publish_selection),
+                    policy::DeferredEffect::publish_selection) &&
+                    !policy::has_effect(
+                        batch.effects,
+                        policy::DeferredEffect::request_selected_artwork),
                 "frame commits contain presentation work only");
         }
     }
@@ -360,6 +678,12 @@ void test_selection_burst_does_not_drop_input() {
                                      publish_selection)
                                  ? 1U
                                  : 0U;
+        selected_artwork_requests += policy::has_effect(
+                                         handoff_batch.effects,
+                                         policy::DeferredEffect::
+                                             request_selected_artwork)
+                                         ? 1U
+                                         : 0U;
     }
     const auto settled_batch = settled.consume();
     palette_calls += policy::has_effect(
@@ -388,11 +712,13 @@ void test_selection_burst_does_not_drop_input() {
         "one non-starving timer arm serves each simulated frame");
     expect(
         publication_calls == expected_commits &&
+            selected_artwork_requests == expected_commits &&
             palette_calls == 1U &&
             artwork_recalculations == 1U,
-        "handoff is fixed-cadence while palette/artwork commit once when quiet");
+        "publication and selected-cover requests are fixed-cadence while full artwork commits once when quiet");
     expect(
         publication_calls * commit_stride == input_count &&
+            selected_artwork_requests * commit_stride == input_count &&
             settled.revision() == input_count,
         "the deterministic burst caps handoffs and retains every heavy revision");
 }
@@ -422,68 +748,171 @@ void test_navigation_animation_gate() {
         "reset treats the next navigation as an isolated step");
 }
 
+void test_cold_projection_selection_handback() {
+    mode_state::State nonempty;
+    const auto default_focus = nonempty.focused_album;
+    nonempty = mode_state::normalize(nonempty, 10U);
+    const auto selected_row = nonempty.focused_album;
+    expect(
+        default_focus == samuel::library_visualizer::no_album &&
+            selected_row == 0U,
+        "a cold nonempty projection hands normalized row zero back to authoritative selection");
+
+    mode_state::State empty;
+    empty = mode_state::normalize(empty, 0U);
+    expect(
+        empty.focused_album == samuel::library_visualizer::no_album,
+        "an empty cold projection keeps the authoritative no-album selection");
+}
+
 void test_twenty_steps_over_three_seconds() {
     constexpr std::size_t album_count = 64U;
     constexpr std::uint64_t input_spacing_ms = 150U;
-    constexpr float transition_duration_ms = 360.0F;
     static_assert(
         policy::navigation_settle_ms > input_spacing_ms,
         "the heavy-work debounce must span the reported input cadence");
 
-    policy::NavigationAnimationGate gate;
     policy::SettledEffectAccumulator settled;
     policy::HandoffEffectAccumulator handoff;
     mode_state::State state;
     state.mode =
-        samuel::library_visualizer::RenderMode::cover_flow;
+        samuel::library_visualizer::RenderMode::mosaic_wall;
     state.focused_album = 0U;
     state = mode_state::normalize(state, album_count);
+    constexpr auto navigation_effects =
+        policy::DeferredEffect::publish_selection |
+        policy::DeferredEffect::request_selected_artwork |
+        policy::DeferredEffect::refresh_palette |
+        policy::DeferredEffect::refresh_artwork_requests;
 
-    std::size_t animated_starts = 0U;
     for (std::size_t index = 0U; index < 20U; ++index) {
-        if (index != 0U && state.transitioning) {
-            state = mode_state::advance(
-                state,
-                album_count,
-                static_cast<float>(input_spacing_ms) /
-                    transition_duration_ms);
-        }
-        const auto now =
-            10'000U + index * input_spacing_ms;
-        const bool animate = gate.allow(
-            now, true, state.transitioning);
-        animated_starts += animate ? 1U : 0U;
         state = mode_state::navigate(
-            state, album_count, 1, false, animate);
-        settled.note(
-            policy::DeferredEffect::publish_selection |
-            policy::DeferredEffect::refresh_palette |
-            policy::DeferredEffect::refresh_artwork_requests);
-        (void)handoff.note(
-            policy::DeferredEffect::publish_selection);
+            state, album_count, 1, false);
+        settled.note(navigation_effects);
+        (void)handoff.note(navigation_effects);
+        const auto handoff_batch = handoff.consume();
         // 150 ms is longer than the fixed 64 ms handoff deadline.
         expect(
-            !handoff.consume().empty(),
+            policy::has_effect(
+                handoff_batch.effects,
+                policy::DeferredEffect::publish_selection) &&
+                policy::has_effect(
+                    handoff_batch.effects,
+                    policy::DeferredEffect::request_selected_artwork),
             "each deliberate step propagates before the next 150 ms input");
-
-        if (index > 0U) {
-            expect(
-                !state.transitioning,
-                "a 150 ms navigation step snaps to its latest target");
-        }
     }
 
     expect(
-        state.focused_album == 20U,
+        state.focused_album == 20U && state.generation == 20U,
         "twenty rapid inputs apply all twenty local selection mutations");
-    expect(
-        animated_starts == 1U,
-        "the reported three-second burst starts only the first transition");
     const auto final_work = settled.consume();
     expect(
         final_work.revision == 20U &&
-            !settled.pending(),
+            !settled.pending() &&
+            !policy::has_effect(
+                final_work.effects,
+                policy::DeferredEffect::request_selected_artwork),
         "the reported burst produces one final heavy-work commit");
+}
+
+void test_stage_artwork_retention_policy() {
+    using stage_artwork::DisplaySource;
+    using stage_artwork::OwnerKey;
+    static_assert(
+        std::is_trivially_copyable_v<OwnerKey> &&
+        std::is_trivially_copyable_v<stage_artwork::DisplayPlan>);
+
+    constexpr OwnerKey current{
+        1U, 11U, 768U, 768U, 100U, 0U};
+    constexpr OwnerKey next{
+        1U, 12U, 768U, 768U, 100U, 0U};
+    constexpr OwnerKey resized{
+        1U, 12U, 1024U, 1024U, 125U, 0U};
+    constexpr OwnerKey stale_candidate{
+        1U, 99U, 768U, 768U, 100U, 0U};
+    constexpr OwnerKey new_library{
+        2U, 12U, 768U, 768U, 100U, 0U};
+
+    const auto cold = stage_artwork::plan(
+        current, {}, false, {}, false, true);
+    expect(
+        cold.source == DisplaySource::none &&
+            !cold.has_owner() &&
+            !cold.adopt_exact_owner &&
+            !cold.clear_retained_owner,
+        "a genuinely cold panel has no fabricated foreground owner");
+
+    const auto first_exact = stage_artwork::plan(
+        current, current, true, {}, false, true);
+    expect(
+        first_exact.source == DisplaySource::exact &&
+            first_exact.presented_owner == current &&
+            first_exact.adopt_exact_owner &&
+            !first_exact.clear_retained_owner,
+        "the first exact current owner is adopted atomically");
+
+    const auto selection_pending = stage_artwork::plan(
+        next, {}, false, current, true, true);
+    expect(
+        selection_pending.source == DisplaySource::retained &&
+            selection_pending.presented_owner == current &&
+            !selection_pending.adopt_exact_owner &&
+            !selection_pending.clear_retained_owner,
+        "a same-library selection miss retains one coherent prior cover");
+
+    const auto stale_completion = stage_artwork::plan(
+        next, stale_candidate, true, current, true, true);
+    expect(
+        stale_completion.source == DisplaySource::retained &&
+            stale_completion.presented_owner == current &&
+            !stale_completion.adopt_exact_owner,
+        "an intermediate asynchronous completion cannot replace the retained cover");
+
+    const auto size_pending = stage_artwork::plan(
+        resized, {}, false, next, true, true);
+    expect(
+        size_pending.source == DisplaySource::retained &&
+            size_pending.presented_owner == next,
+        "a same-library size-bucket miss scales the coherent owner without another placeholder");
+
+    const auto next_exact = stage_artwork::plan(
+        next, next, true, current, true, true);
+    const auto already_exact = stage_artwork::plan(
+        current, current, true, current, true, true);
+    expect(
+        next_exact.source == DisplaySource::exact &&
+            next_exact.adopt_exact_owner &&
+            already_exact.source == DisplaySource::exact &&
+            !already_exact.adopt_exact_owner,
+        "only a changed exact owner advances retained presentation identity");
+
+    const auto replaced_library = stage_artwork::plan(
+        new_library, {}, false, current, true, true);
+    const auto mosaic = stage_artwork::plan(
+        next, {}, false, current, true, false);
+    const auto invalid_target = stage_artwork::plan(
+        {}, {}, false, current, true, true);
+    expect(
+        replaced_library.source == DisplaySource::none &&
+            replaced_library.clear_retained_owner &&
+            mosaic.source == DisplaySource::none &&
+            mosaic.clear_retained_owner &&
+            invalid_target.source == DisplaySource::none &&
+            invalid_target.clear_retained_owner,
+        "library authority changes, invalid targets, and Mosaic reject retained Single Cover art");
+
+    std::size_t retained_frames = 0U;
+    for (std::uint64_t index = 0U; index < 100'000U; ++index) {
+        OwnerKey target = next;
+        target.album_token = index + 2U;
+        const auto frame = stage_artwork::plan(
+            target, {}, false, current, true, true);
+        retained_frames +=
+            frame.source == DisplaySource::retained ? 1U : 0U;
+    }
+    expect(
+        retained_frames == 100'000U,
+        "one hundred thousand cold navigation targets retain one constant-size owner state");
 }
 
 void test_frame_style_policy() {
@@ -497,12 +926,21 @@ void test_frame_style_policy() {
                     frame_style::metrics(width, height, scale);
                 const float cap = std::max(
                     0.25F, std::min(width, height) / 12.0F);
+                constexpr float epsilon = 0.001F;
                 expect(
                     metrics.valid() &&
-                        metrics.shadow_offset <= cap &&
-                        metrics.shadow_width <= cap &&
-                        metrics.glow_width <= cap &&
-                        metrics.image_inset <= cap,
+                        metrics.ambient_spread +
+                                metrics.ambient_offset_y <=
+                            cap + epsilon &&
+                        metrics.contact_spread +
+                                metrics.contact_offset_y <=
+                            cap + epsilon &&
+                        metrics.edge_width <= cap + epsilon &&
+                        metrics.selection_halo_spread +
+                                metrics.selection_halo_width * 0.5F <=
+                            cap * 1.5F + epsilon &&
+                        metrics.selection_lift <= cap + epsilon &&
+                        metrics.image_inset <= cap + epsilon,
                     "artwork frame remains finite and size/DPI bounded");
             }
         }
@@ -514,6 +952,383 @@ void test_frame_style_policy() {
             1.0F)
             .valid(),
         "hostile frame geometry falls back to safe minimal metrics");
+    static_assert(
+        std::is_trivially_copyable_v<frame_style::FramePlan>);
+
+    using BorderWeight = frame_style::BorderWeight;
+    using ShadowDepth = frame_style::ShadowDepth;
+    using BorderTone = frame_style::BorderTone;
+    constexpr std::array<BorderWeight, 7> border_weights{{
+        BorderWeight::off,
+        BorderWeight::minimal,
+        BorderWeight::fine,
+        BorderWeight::defined,
+        BorderWeight::bold,
+        BorderWeight::heavy,
+        BorderWeight::maximum,
+    }};
+    constexpr std::array<ShadowDepth, 6> shadow_depths{{
+        ShadowDepth::off,
+        ShadowDepth::soft,
+        ShadowDepth::balanced,
+        ShadowDepth::strong,
+        ShadowDepth::deep,
+        ShadowDepth::maximum,
+    }};
+    constexpr std::array<BorderTone, 4> border_tones{{
+        BorderTone::album_accent,
+        BorderTone::adaptive_contrast,
+        BorderTone::bright_neutral,
+        BorderTone::dark_neutral,
+    }};
+
+    bool normalized_presets = true;
+    for (const auto value : border_weights) {
+        normalized_presets =
+            normalized_presets &&
+            frame_style::normalize_border_weight(
+                static_cast<std::int32_t>(value)) == value;
+    }
+    for (const auto value : shadow_depths) {
+        normalized_presets =
+            normalized_presets &&
+            frame_style::normalize_shadow_depth(
+                static_cast<std::int32_t>(value)) == value;
+    }
+    for (const auto value : border_tones) {
+        normalized_presets =
+            normalized_presets &&
+            frame_style::normalize_border_tone(
+                static_cast<std::int32_t>(value)) == value;
+    }
+    expect(
+        normalized_presets &&
+            frame_style::normalize_border_weight(
+                std::numeric_limits<std::int64_t>::min()) ==
+                BorderWeight::defined &&
+            frame_style::normalize_border_weight(
+                std::numeric_limits<std::int64_t>::max()) ==
+                BorderWeight::defined &&
+            frame_style::normalize_shadow_depth(-1) ==
+                ShadowDepth::balanced &&
+            frame_style::normalize_shadow_depth(6) ==
+                ShadowDepth::balanced &&
+            frame_style::normalize_border_tone(-1) ==
+                BorderTone::album_accent &&
+            frame_style::normalize_border_tone(4) ==
+                BorderTone::album_accent,
+        "frame preset normalization accepts only exact typed wires");
+
+    const auto same_metrics = [](
+                                  const frame_style::Metrics& left,
+                                  const frame_style::Metrics& right) noexcept {
+        return left.corner_radius == right.corner_radius &&
+               left.image_inset == right.image_inset &&
+               left.ambient_spread == right.ambient_spread &&
+               left.ambient_offset_y == right.ambient_offset_y &&
+               left.contact_spread == right.contact_spread &&
+               left.contact_offset_y == right.contact_offset_y &&
+               left.edge_width == right.edge_width &&
+               left.selection_halo_spread ==
+                   right.selection_halo_spread &&
+               left.selection_halo_width ==
+                   right.selection_halo_width &&
+               left.selection_lift == right.selection_lift;
+    };
+
+    const float infinity =
+        std::numeric_limits<float>::infinity();
+    const float nan =
+        std::numeric_limits<float>::quiet_NaN();
+    const std::array<float, 9> hostile_widths{{
+        -infinity, -1.0F, 0.0F, 1.0F, 16.0F,
+        320.0F, 4096.0F, infinity, nan,
+    }};
+    const std::array<float, 8> hostile_heights{{
+        -infinity, -8.0F, 0.0F, 1.0F,
+        24.0F, 640.0F, infinity, nan,
+    }};
+    const std::array<float, 8> hostile_scales{{
+        -infinity, -1.0F, 0.0F, 0.25F,
+        1.0F, 4.0F, infinity, nan,
+    }};
+
+    for (const float width : hostile_widths) {
+        for (const float height : hostile_heights) {
+            for (const float scale : hostile_scales) {
+                const auto legacy =
+                    frame_style::metrics(width, height, scale);
+                const auto defaults = frame_style::resolve(
+                    width,
+                    height,
+                    scale,
+                    BorderWeight::defined,
+                    ShadowDepth::balanced,
+                    BorderTone::album_accent);
+                expect(
+                    defaults.valid() &&
+                        same_metrics(defaults.geometry, legacy) &&
+                        defaults.ambient_alpha == 64U &&
+                        defaults.contact_alpha == 132U &&
+                        defaults.selected_edge_alpha == 232U &&
+                        defaults.unselected_edge_alpha == 96U &&
+                        defaults.selection_halo_alpha == 220U &&
+                        defaults.draw_ambient_shadow &&
+                        defaults.draw_contact_shadow &&
+                        defaults.draw_edge &&
+                        defaults.draw_selection_halo,
+                    "default frame plan is bit-exact with legacy metrics and alphas");
+
+                for (const auto weight : border_weights) {
+                    for (const auto depth : shadow_depths) {
+                        for (const auto tone : border_tones) {
+                            const auto plan = frame_style::resolve(
+                                width,
+                                height,
+                                scale,
+                                weight,
+                                depth,
+                                tone);
+                            const bool border_off =
+                                weight == BorderWeight::off;
+                            const bool shadow_off =
+                                depth == ShadowDepth::off;
+                            expect(
+                                plan.valid() &&
+                                    plan.border_weight == weight &&
+                                    plan.shadow_depth == depth &&
+                                    plan.border_tone == tone &&
+                                    plan.draw_edge == !border_off &&
+                                    plan.draw_selection_halo ==
+                                        !border_off &&
+                                    (border_off
+                                         ? plan.selected_edge_alpha == 0U &&
+                                               plan.unselected_edge_alpha ==
+                                                   0U &&
+                                               plan.selection_halo_alpha ==
+                                                   0U &&
+                                               plan.geometry.image_inset ==
+                                                   0.0F
+                                         : plan.selected_edge_alpha > 0U &&
+                                               plan.unselected_edge_alpha >
+                                                   0U &&
+                                               plan.selection_halo_alpha >
+                                                   0U) &&
+                                    plan.draw_ambient_shadow ==
+                                        !shadow_off &&
+                                    plan.draw_contact_shadow ==
+                                        !shadow_off &&
+                                    (shadow_off
+                                         ? plan.ambient_alpha == 0U &&
+                                               plan.contact_alpha == 0U
+                                         : plan.ambient_alpha > 0U &&
+                                               plan.contact_alpha > 0U),
+                                "all hostile frame/preset combinations fail closed coherently");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    constexpr std::array<float, 6> valid_widths{{
+        1.0F, 16.0F, 64.0F, 320.0F, 1024.0F, 4096.0F,
+    }};
+    constexpr std::array<float, 5> valid_heights{{
+        1.0F, 24.0F, 128.0F, 640.0F, 2160.0F,
+    }};
+    constexpr std::array<float, 5> valid_scales{{
+        0.25F, 0.5F, 1.0F, 2.0F, 4.0F,
+    }};
+    constexpr float epsilon = 0.001F;
+    for (const float width : valid_widths) {
+        for (const float height : valid_heights) {
+            for (const float scale : valid_scales) {
+                const float extent =
+                    std::max(1.0F, std::min(width, height));
+                const float bounded_scale =
+                    std::clamp(scale, 0.25F, 4.0F);
+                const float cap = std::max(
+                    0.25F,
+                    std::min(
+                        extent / 12.0F,
+                        3.0F * bounded_scale));
+
+                float previous_edge = -1.0F;
+                float previous_inset = -1.0F;
+                float previous_halo_width = -1.0F;
+                std::uint8_t previous_selected_alpha = 0U;
+                std::uint8_t previous_unselected_alpha = 0U;
+                std::uint8_t previous_halo_alpha = 0U;
+                for (const auto weight : border_weights) {
+                    const auto plan = frame_style::resolve(
+                        width,
+                        height,
+                        scale,
+                        weight,
+                        ShadowDepth::balanced,
+                        BorderTone::album_accent);
+                    const float effective_edge =
+                        plan.draw_edge
+                            ? plan.geometry.edge_width
+                            : 0.0F;
+                    const float effective_halo_width =
+                        plan.draw_selection_halo
+                            ? plan.geometry.selection_halo_width
+                            : 0.0F;
+                    expect(
+                        plan.valid() &&
+                            plan.geometry.ambient_spread +
+                                    plan.geometry.ambient_offset_y <=
+                                cap + epsilon &&
+                            plan.geometry.contact_spread +
+                                    plan.geometry.contact_offset_y <=
+                                cap + epsilon &&
+                            effective_edge <= cap + epsilon &&
+                            plan.geometry.selection_halo_spread +
+                                    effective_halo_width * 0.5F <=
+                                cap * 1.5F + epsilon &&
+                            plan.geometry.image_inset <=
+                                cap + epsilon &&
+                            effective_edge + epsilon >=
+                                previous_edge &&
+                            plan.geometry.image_inset + epsilon >=
+                                previous_inset &&
+                            effective_halo_width + epsilon >=
+                                previous_halo_width &&
+                            plan.selected_edge_alpha >=
+                                previous_selected_alpha &&
+                            plan.unselected_edge_alpha >=
+                                previous_unselected_alpha &&
+                            plan.selection_halo_alpha >=
+                                previous_halo_alpha,
+                        "border presets are monotonic and remain inside the Mosaic half-gap cap");
+                    previous_edge = effective_edge;
+                    previous_inset = plan.geometry.image_inset;
+                    previous_halo_width =
+                        effective_halo_width;
+                    previous_selected_alpha =
+                        plan.selected_edge_alpha;
+                    previous_unselected_alpha =
+                        plan.unselected_edge_alpha;
+                    previous_halo_alpha =
+                        plan.selection_halo_alpha;
+                }
+
+                std::uint8_t previous_ambient_alpha = 0U;
+                std::uint8_t previous_contact_alpha = 0U;
+                float previous_ambient_reach = -1.0F;
+                float previous_contact_reach = -1.0F;
+                for (const auto depth : shadow_depths) {
+                    const auto plan = frame_style::resolve(
+                        width,
+                        height,
+                        scale,
+                        BorderWeight::defined,
+                        depth,
+                        BorderTone::album_accent);
+                    const float ambient_reach =
+                        plan.draw_ambient_shadow
+                            ? plan.geometry.ambient_spread +
+                                  plan.geometry.ambient_offset_y
+                            : 0.0F;
+                    const float contact_reach =
+                        plan.draw_contact_shadow
+                            ? plan.geometry.contact_spread +
+                                  plan.geometry.contact_offset_y
+                            : 0.0F;
+                    expect(
+                        plan.valid() &&
+                            ambient_reach <= cap + epsilon &&
+                            contact_reach <= cap + epsilon &&
+                            ambient_reach + epsilon >=
+                                previous_ambient_reach &&
+                            contact_reach + epsilon >=
+                                previous_contact_reach &&
+                            plan.ambient_alpha >=
+                                previous_ambient_alpha &&
+                            plan.contact_alpha >=
+                                previous_contact_alpha,
+                        "shadow presets are monotonic and retain bounded two-silhouette geometry");
+                    previous_ambient_alpha =
+                        plan.ambient_alpha;
+                    previous_contact_alpha =
+                        plan.contact_alpha;
+                    previous_ambient_reach =
+                        ambient_reach;
+                    previous_contact_reach =
+                        contact_reach;
+                }
+
+                const auto reference = frame_style::resolve(
+                    width,
+                    height,
+                    scale,
+                    BorderWeight::defined,
+                    ShadowDepth::balanced,
+                    BorderTone::album_accent);
+                for (const auto tone : border_tones) {
+                    const auto plan = frame_style::resolve(
+                        width,
+                        height,
+                        scale,
+                        BorderWeight::defined,
+                        ShadowDepth::balanced,
+                        tone);
+                    expect(
+                        plan.valid() &&
+                            plan.border_tone == tone &&
+                            same_metrics(
+                                plan.geometry,
+                                reference.geometry) &&
+                            plan.ambient_alpha ==
+                                reference.ambient_alpha &&
+                            plan.contact_alpha ==
+                                reference.contact_alpha &&
+                            plan.selected_edge_alpha ==
+                                reference.selected_edge_alpha &&
+                            plan.unselected_edge_alpha ==
+                                reference.unselected_edge_alpha &&
+                            plan.selection_halo_alpha ==
+                                reference.selection_halo_alpha,
+                        "border tone changes identity without changing geometry or layer cost");
+                }
+            }
+        }
+    }
+
+    const auto defined = frame_style::resolve(
+        640.0F,
+        640.0F,
+        1.0F,
+        BorderWeight::defined,
+        ShadowDepth::balanced,
+        BorderTone::album_accent);
+    const auto maximum = frame_style::resolve(
+        640.0F,
+        640.0F,
+        1.0F,
+        BorderWeight::maximum,
+        ShadowDepth::maximum,
+        BorderTone::album_accent);
+    expect(
+        maximum.geometry.edge_width >
+                defined.geometry.edge_width &&
+            maximum.geometry.image_inset >
+                defined.geometry.image_inset &&
+            maximum.geometry.selection_halo_width >
+                defined.geometry.selection_halo_width &&
+            maximum.selected_edge_alpha >
+                defined.selected_edge_alpha &&
+            maximum.unselected_edge_alpha >
+                defined.unselected_edge_alpha &&
+            maximum.selection_halo_alpha >
+                defined.selection_halo_alpha &&
+            maximum.ambient_alpha >
+                defined.ambient_alpha &&
+            maximum.contact_alpha >
+                defined.contact_alpha,
+        "Maximum is visibly stronger than the exact legacy-equivalent defaults");
 }
 
 void test_dirty_region_paint_plan() {
@@ -525,8 +1340,15 @@ void test_dirty_region_paint_plan() {
     constexpr paint_policy::Rect one_row{
         0.0, 1330.0, 3840.0, 1370.0};
 
+    constexpr auto stable_dirty = paint_policy::effective_dirty(
+        one_row, client, false);
+    static_assert(
+        stable_dirty.left == one_row.left &&
+        stable_dirty.top == one_row.top &&
+        stable_dirty.right == one_row.right &&
+        stable_dirty.bottom == one_row.bottom);
     const auto row_plan = paint_policy::plan(
-        one_row, stage, toolbar, header, rows, 40.0, 24U);
+        stable_dirty, stage, toolbar, header, rows, 40.0, 24U);
     expect(
         row_plan.draw_rows && !row_plan.draw_stage &&
             !row_plan.draw_toolbar && !row_plan.draw_header,
@@ -541,14 +1363,79 @@ void test_dirty_region_paint_plan() {
                 paint_policy::pixel_area(client) / 50U,
         "the row-only blit is bounded far below the complete 4K surface");
 
+    constexpr auto recreated_target_dirty =
+        paint_policy::effective_dirty(one_row, client, true);
+    static_assert(
+        recreated_target_dirty.left == client.left &&
+        recreated_target_dirty.top == client.top &&
+        recreated_target_dirty.right == client.right &&
+        recreated_target_dirty.bottom == client.bottom);
     const auto full_plan = paint_policy::plan(
-        client, stage, toolbar, header, rows, 40.0, 24U);
+        recreated_target_dirty,
+        stage,
+        toolbar,
+        header,
+        rows,
+        40.0,
+        24U);
     expect(
         full_plan.draw_stage && full_plan.draw_toolbar &&
             full_plan.draw_header && full_plan.draw_rows &&
             full_plan.first_visible_row_offset == 0U &&
-            full_plan.visible_row_offset_end == 24U,
-        "a complete invalidation still produces one coherent full frame");
+            full_plan.visible_row_offset_end == 24U &&
+            full_plan.dirty_pixels ==
+                paint_policy::pixel_area(client),
+        "a recreated target expands one-row damage into one coherent full-client frame");
+
+    constexpr paint_policy::Rect partially_outside{
+        -50.0, 2130.0, 100.0, 2200.0};
+    constexpr auto clipped = paint_policy::effective_dirty(
+        partially_outside, client, false);
+    expect(
+        clipped.left == 0.0 && clipped.top == 2130.0 &&
+            clipped.right == 100.0 && clipped.bottom == 2160.0,
+        "stable-target damage is clipped to the client before paint planning");
+    expect(
+        !paint_policy::effective_dirty(
+             paint_policy::Rect{4000.0, 0.0, 4100.0, 40.0},
+             client,
+             false)
+             .valid() &&
+            !paint_policy::effective_dirty(
+                 one_row,
+                 paint_policy::Rect{},
+                 true)
+                 .valid(),
+        "out-of-client damage and invalid clients normalize to an empty region");
+
+    constexpr bool partial_domain_retry_requires_full =
+        paint_policy::domain_retry_requires_full_recovery(
+            one_row, client);
+    expect(
+        partial_domain_retry_requires_full &&
+            !paint_policy::domain_retry_requires_full_recovery(
+                client, client) &&
+            !paint_policy::domain_retry_requires_full_recovery(
+                one_row, paint_policy::Rect{}),
+        "only an original partial client paint carries full recovery into the bounded domain-loss retry");
+
+    bool full_recovery_required = false;
+    bool queued_full_no_erase_repaint = false;
+    constexpr bool first_end_draw_lost_domain = true;
+    constexpr bool retry_resource_failed = true;
+    if (first_end_draw_lost_domain) {
+        full_recovery_required =
+            full_recovery_required ||
+            paint_policy::domain_retry_requires_full_recovery(
+                one_row, client);
+        if (retry_resource_failed) {
+            queued_full_no_erase_repaint =
+                full_recovery_required;
+        }
+    }
+    expect(
+        full_recovery_required && queued_full_no_erase_repaint,
+        "partial EndDraw domain loss plus exhausted retry queues one complete no-erase recovery paint");
 }
 
 void test_palette_invalidation_dependencies() {
@@ -740,12 +1627,19 @@ void run_micro_benchmark() {
 int main() {
     test_library_initialization_admission();
     test_effect_accumulator();
+    test_marquee_owner_refresh_coalescing();
+    test_splitter_repaint_coalescing();
+    test_toolbar_splitter_repaint_coalescing();
+    test_column_resize_repaint_coalescing();
+    test_column_resize_bidirectional_and_bounded();
     test_settled_effect_accumulator();
+    test_selected_artwork_fixed_cadence();
     test_async_delivery_recovery_mailbox();
     test_raster_animation_pacing();
     test_selection_burst_does_not_drop_input();
     test_navigation_animation_gate();
     test_twenty_steps_over_three_seconds();
+    test_stage_artwork_retention_policy();
     test_frame_style_policy();
     test_dirty_region_paint_plan();
     test_palette_invalidation_dependencies();
