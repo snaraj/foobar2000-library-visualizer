@@ -35,6 +35,15 @@ inline void append_u32(
     output.push_back(static_cast<std::uint8_t>((value >> 24U) & 0xFFU));
 }
 
+inline void append_u64(
+    std::vector<std::uint8_t>& output,
+    std::uint64_t value) {
+    for (unsigned byte = 0U; byte < 8U; ++byte) {
+        output.push_back(static_cast<std::uint8_t>(
+            (value >> (byte * 8U)) & 0xFFU));
+    }
+}
+
 class Cursor {
 public:
     Cursor(const std::uint8_t* data, std::size_t size) noexcept
@@ -65,6 +74,20 @@ public:
                 (static_cast<std::uint32_t>(data_[3]) << 24U);
         data_ += 4U;
         remaining_ -= 4U;
+        return true;
+    }
+
+    bool read_u64(std::uint64_t& value) noexcept {
+        if (!data_ || remaining_ < 8U) {
+            return false;
+        }
+        value = 0U;
+        for (unsigned byte = 0U; byte < 8U; ++byte) {
+            value |= static_cast<std::uint64_t>(data_[byte])
+                     << (byte * 8U);
+        }
+        data_ += 8U;
+        remaining_ -= 8U;
         return true;
     }
 
@@ -109,7 +132,7 @@ inline std::vector<std::uint8_t> encode(
     LibraryConfiguration value) {
     value.normalize();
     std::vector<std::uint8_t> output;
-    output.reserve(96U + value.background_path_utf8.size());
+    output.reserve(132U + value.background_path_utf8.size());
     detail::append_i32(output, LibraryConfiguration::current_version);
     detail::append_i32(
         output, static_cast<std::int32_t>(value.render_mode));
@@ -126,12 +149,14 @@ inline std::vector<std::uint8_t> encode(
     detail::append_i32(output, value.prefetch_albums);
     detail::append_i32(output, value.artwork_cache_entries);
     detail::append_i32(output, value.artwork_cache_megabytes);
-    detail::append_i32(output, value.animation_duration_ms);
+    // Retired v1 cover-transition slots remain in place forever. They are
+    // codec-only and cannot affect runtime behavior.
+    detail::append_i32(output, 360);
     detail::append_i32(output, value.search_debounce_ms);
     output.push_back(value.show_thumbnails ? 1U : 0U);
     output.push_back(value.show_year ? 1U : 0U);
     output.push_back(value.show_track_count ? 1U : 0U);
-    output.push_back(value.animation_enabled ? 1U : 0U);
+    output.push_back(0U);
     output.push_back(value.wrap_cover_navigation ? 1U : 0U);
     // Version 2 append-only field. Keep every v1 byte above stable.
     detail::append_i32(output, value.artwork_table_gap_dip);
@@ -151,9 +176,28 @@ inline std::vector<std::uint8_t> encode(
     output.push_back(value.background_reduced_motion ? 1U : 0U);
     // Version 4 append-only diagnostics contract.
     output.push_back(value.console_diagnostics ? 1U : 0U);
-    // Version 5 append-only album-art backdrop controls.
+    // Version 5 append-only album-art backdrop slots. The second scalar is
+    // retired but retained so every historical offset remains stable.
     detail::append_i32(output, value.album_art_blur_percent);
-    detail::append_i32(output, value.album_art_opacity_percent);
+    detail::append_i32(output, 100);
+    // Version 6 append-only album-art glass composition control.
+    detail::append_i32(output, value.glass_strength_percent);
+    // Version 7 append-only search-toolbar geometry.
+    detail::append_i32(output, value.search_toolbar_height_dip);
+    // Version 8 append-only Single Cover geometry and frame composition.
+    detail::append_i32(output, value.single_cover_size_percent);
+    detail::append_i32(
+        output,
+        static_cast<std::int32_t>(value.artwork_border_weight));
+    detail::append_i32(
+        output,
+        static_cast<std::int32_t>(value.artwork_shadow_depth));
+    detail::append_i32(
+        output,
+        static_cast<std::int32_t>(value.artwork_border_tone));
+    // Version 9 append-only table widths and hovered-album marquee dwell.
+    detail::append_u64(output, value.table_column_width_profile);
+    detail::append_i32(output, value.marquee_hover_delay_ms);
     return output;
 }
 
@@ -174,6 +218,8 @@ inline bool decode(
         std::int32_t follow_mode = 0;
         std::int32_t view_mode = 0;
         std::int32_t direction = 0;
+        std::int32_t retired_v1_duration = 0;
+        bool retired_v1_animation = false;
         LibraryConfiguration next;
         if (!cursor.read_i32(version) || version < 1 ||
             version > LibraryConfiguration::current_version ||
@@ -188,12 +234,12 @@ inline bool decode(
             !cursor.read_i32(next.prefetch_albums) ||
             !cursor.read_i32(next.artwork_cache_entries) ||
             !cursor.read_i32(next.artwork_cache_megabytes) ||
-            !cursor.read_i32(next.animation_duration_ms) ||
+            !cursor.read_i32(retired_v1_duration) ||
             !cursor.read_i32(next.search_debounce_ms) ||
             !cursor.read_flag(next.show_thumbnails) ||
             !cursor.read_flag(next.show_year) ||
             !cursor.read_flag(next.show_track_count) ||
-            !cursor.read_flag(next.animation_enabled) ||
+            !cursor.read_flag(retired_v1_animation) ||
             !cursor.read_flag(next.wrap_cover_navigation)) {
             return false;
         }
@@ -220,9 +266,42 @@ inline bool decode(
             !cursor.read_flag(next.console_diagnostics)) {
             return false;
         }
-        if (version >= 5 &&
-            (!cursor.read_i32(next.album_art_blur_percent) ||
-             !cursor.read_i32(next.album_art_opacity_percent))) {
+        if (version >= 5) {
+            std::int32_t retired_v5_scalar = 0;
+            if (!cursor.read_i32(next.album_art_blur_percent) ||
+                !cursor.read_i32(retired_v5_scalar)) {
+                return false;
+            }
+        }
+        if (version >= 6 &&
+            !cursor.read_i32(next.glass_strength_percent)) {
+            return false;
+        }
+        if (version >= 7 &&
+            !cursor.read_i32(next.search_toolbar_height_dip)) {
+            return false;
+        }
+        if (version >= 8) {
+            std::int32_t border_weight = 0;
+            std::int32_t shadow_depth = 0;
+            std::int32_t border_tone = 0;
+            if (!cursor.read_i32(next.single_cover_size_percent) ||
+                !cursor.read_i32(border_weight) ||
+                !cursor.read_i32(shadow_depth) ||
+                !cursor.read_i32(border_tone)) {
+                return false;
+            }
+            next.artwork_border_weight =
+                static_cast<artwork_frame_style::BorderWeight>(
+                    border_weight);
+            next.artwork_shadow_depth =
+                static_cast<artwork_frame_style::ShadowDepth>(shadow_depth);
+            next.artwork_border_tone =
+                static_cast<artwork_frame_style::BorderTone>(border_tone);
+        }
+        if (version >= 9 &&
+            (!cursor.read_u64(next.table_column_width_profile) ||
+             !cursor.read_i32(next.marquee_hover_delay_ms))) {
             return false;
         }
         next.render_mode =

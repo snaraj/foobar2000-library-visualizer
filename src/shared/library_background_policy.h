@@ -9,20 +9,20 @@
 
 namespace samuel::library_visualizer::background_policy {
 
-// Append-only persisted values. Album material remains zero so every legacy
-// element keeps the existing artwork-led presentation without migration.
+// Persisted values 1 and 2 remain stable. Raw value 0 is a retired legacy
+// source and normalizes to album artwork at every boundary.
 enum class SourceMode : std::int32_t {
-    album_material = 0,
     custom_raster = 1,
     album_art_backdrop = 2,
 };
 
 struct CompositionPlan {
-    SourceMode source = SourceMode::album_material;
+    SourceMode source = SourceMode::album_art_backdrop;
     bool draw_custom_raster = false;
+    bool draw_album_art = true;
     std::uint8_t tint_alpha = 0U;
     std::uint8_t scrim_alpha = 0U;
-    std::uint8_t vignette_alpha = 0U;
+    std::uint8_t glass_alpha = 0U;
 };
 
 inline std::int32_t normalize_percent(std::int64_t value) noexcept {
@@ -35,40 +35,46 @@ inline SourceMode normalize_source_mode(std::int64_t value) noexcept {
         static_cast<std::int64_t>(SourceMode::custom_raster)) {
         return SourceMode::custom_raster;
     }
-    return value ==
-                   static_cast<std::int64_t>(
-                       SourceMode::album_art_backdrop)
-               ? SourceMode::album_art_backdrop
-               : SourceMode::album_material;
+    return SourceMode::album_art_backdrop;
 }
 
 inline CompositionPlan compose(
     std::int64_t raw_source,
     bool raster_valid,
     std::int64_t raw_tint_percent,
-    std::int64_t raw_scrim_percent) noexcept {
+    std::int64_t raw_scrim_percent,
+    std::int64_t raw_glass_percent = 0) noexcept {
     CompositionPlan result;
     result.source = normalize_source_mode(raw_source);
     result.draw_custom_raster =
         result.source == SourceMode::custom_raster && raster_valid;
+    result.draw_album_art =
+        result.source == SourceMode::album_art_backdrop;
+    const auto tint = normalize_percent(raw_tint_percent);
+    result.tint_alpha = static_cast<std::uint8_t>(
+        std::clamp((tint * 148 + 50) / 100, 0, 148));
     if (result.source == SourceMode::album_art_backdrop) {
+        const auto glass = normalize_percent(raw_glass_percent);
+        // Even maximum glass retains more than half of the artwork signal.
+        result.glass_alpha = static_cast<std::uint8_t>(
+            std::clamp((glass * 112 + 50) / 100, 0, 112));
         return result;
     }
     if (!result.draw_custom_raster) {
-        result.source = SourceMode::album_material;
+        // Keep the user's custom-source selection and stored path intact while
+        // paint falls back to the clean stage material.
+        result.tint_alpha = 0U;
         return result;
     }
 
-    const auto tint = normalize_percent(raw_tint_percent);
     const auto scrim = normalize_percent(raw_scrim_percent);
-    // The stage media must remain visible and album art must remain primary.
+    // Keep the custom media visible while bounding readability overlays.
     // Tint is capped below opacity; scrim is the explicit readability control.
     result.tint_alpha = static_cast<std::uint8_t>(
         std::clamp((tint * 148 + 50) / 100, 0, 148));
     result.scrim_alpha = static_cast<std::uint8_t>(
         std::clamp((scrim * 184 + 50) / 100, 0, 184));
-    result.vignette_alpha = static_cast<std::uint8_t>(
-        std::clamp(20 + (scrim * 66 + 50) / 100, 20, 86));
+
     return result;
 }
 

@@ -121,7 +121,10 @@ std::wstring media_foundation_url_from_path(
     return path;
 }
 
-bool probe_wic_capability(const std::wstring& path) noexcept {
+bool probe_wic_capability(std::vector<BYTE>& bytes) noexcept {
+    if (bytes.empty() || bytes.size() > static_cast<std::size_t>(UINT_MAX)) {
+        return false;
+    }
     const HRESULT apartment =
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitialize = SUCCEEDED(apartment);
@@ -131,6 +134,7 @@ bool probe_wic_capability(const std::wstring& path) noexcept {
 
     bool supported = false;
     ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
     ComPtr<IWICBitmapDecoder> decoder;
     ComPtr<IWICBitmapFrameDecode> frame;
     if (SUCCEEDED(CoCreateInstance(
@@ -147,10 +151,13 @@ bool probe_wic_capability(const std::wstring& path) noexcept {
         UINT width = 0U;
         UINT height = 0U;
         supported =
-            SUCCEEDED(factory->CreateDecoderFromFilename(
-                path.c_str(),
+            SUCCEEDED(factory->CreateStream(&stream)) &&
+            SUCCEEDED(stream->InitializeFromMemory(
+                bytes.data(),
+                static_cast<DWORD>(bytes.size()))) &&
+            SUCCEEDED(factory->CreateDecoderFromStream(
+                stream.Get(),
                 nullptr,
-                GENERIC_READ,
                 WICDecodeMetadataCacheOnDemand,
                 &decoder)) &&
             SUCCEEDED(decoder->GetFrameCount(&frame_count)) &&
@@ -160,6 +167,7 @@ bool probe_wic_capability(const std::wstring& path) noexcept {
             valid_background_dimensions(width, height);
     }
     frame.Reset();
+    stream.Reset();
     decoder.Reset();
     factory.Reset();
     if (uninitialize) {
@@ -1245,48 +1253,47 @@ ApngDecodeStatus decode_apng_sequence(
 
 BackgroundMediaType probe_background_media_file(
     const std::wstring& path) noexcept {
-    if (!safety::valid_media_path(path)) {
-        return BackgroundMediaType::unsupported;
+    return probe_background_media_file(
+        open_stable_local_media_file(path), nullptr);
+}
+
+BackgroundMediaType probe_background_media_file(
+    const StableMediaFileRef& file,
+    std::vector<BYTE>* retained_raster_bytes) noexcept {
+    if (retained_raster_bytes) {
+        retained_raster_bytes->clear();
     }
-    HANDLE file = CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        return BackgroundMediaType::unsupported;
-    }
-    LARGE_INTEGER source_size{};
-    const bool capability_probe_allowed =
-        GetFileSizeEx(file, &source_size) != FALSE &&
-        source_size.QuadPart > 0 &&
-        static_cast<std::uint64_t>(source_size.QuadPart) <=
-            safety::k_max_image_source_bytes;
-    std::array<std::uint8_t, k_signature_probe_bytes> bytes{};
-    DWORD received = 0U;
-    const bool read =
-        ReadFile(
-            file,
-            bytes.data(),
-            static_cast<DWORD>(bytes.size()),
-            &received,
-            nullptr) != FALSE;
-    CloseHandle(file);
-    if (!read || received == 0U) {
+    std::array<std::uint8_t, k_signature_probe_bytes> signature{};
+    std::size_t received = 0U;
+    if (!file || !read_media_file_prefix(
+                     file,
+                     signature.data(),
+                     signature.size(),
+                     received)) {
         return BackgroundMediaType::unsupported;
     }
     const auto detected = classify_background_media_signature(
-        bytes.data(), static_cast<std::size_t>(received));
-    if (is_supported_background_media(detected)) {
+        signature.data(), received);
+    if (detected == BackgroundMediaType::video) {
         return detected;
     }
-    if (!capability_probe_allowed) {
+
+    std::vector<BYTE> local_bytes;
+    auto& raster_bytes = retained_raster_bytes
+                             ? *retained_raster_bytes
+                             : local_bytes;
+    if (is_supported_background_media(detected)) {
+        if (retained_raster_bytes &&
+            !read_bounded_image_file(file, raster_bytes)) {
+            return BackgroundMediaType::unsupported;
+        }
+        return detected;
+    }
+    if (!safety::valid_image_source_bytes(file->size()) ||
+        !read_bounded_image_file(file, raster_bytes)) {
         return BackgroundMediaType::unsupported;
     }
-    if (probe_wic_capability(path)) {
+    if (probe_wic_capability(raster_bytes)) {
         return select_background_decoder_with_fallback(
             detected, true, false);
     }
@@ -1370,7 +1377,7 @@ struct LoopingVideoBackground::State {
 struct LoopingVideoBackground::Scheduler {
     struct Pending {
         std::shared_ptr<State> state;
-        std::wstring path;
+        StableMediaFileRef file;
         std::chrono::steady_clock::time_point admission_deadline{};
     };
 
@@ -1977,13 +1984,13 @@ void LoopingVideoBackground::expire_pending_sessions(
 
 bool LoopingVideoBackground::launch_worker(
     std::shared_ptr<State> state,
-    std::wstring path) noexcept {
+    StableMediaFileRef file) noexcept {
     try {
         std::thread(
             [state = std::move(state),
-             path = std::move(path)]() mutable {
+             file = std::move(file)]() mutable {
                 LoopingVideoBackground::worker_main(
-                    std::move(state), std::move(path));
+                    std::move(state), std::move(file));
                 LoopingVideoBackground::worker_finished();
             })
             .detach();
@@ -1995,8 +2002,8 @@ bool LoopingVideoBackground::launch_worker(
 
 bool LoopingVideoBackground::schedule_worker(
     const std::shared_ptr<State>& state,
-    const std::wstring& path) noexcept {
-    if (!state) {
+    StableMediaFileRef file) noexcept {
+    if (!state || !file) {
         return false;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -2031,12 +2038,12 @@ bool LoopingVideoBackground::schedule_worker(
                 scheduler.pending.push_back(
                     Scheduler::Pending{
                         state,
-                        path,
+                        std::move(file),
                         now + k_pending_video_admission_timeout});
                 return true;
             }
         }
-        if (launch_now && launch_worker(state, path)) {
+        if (launch_now && launch_worker(state, std::move(file))) {
             return true;
         }
     } catch (...) {
@@ -2109,7 +2116,7 @@ void LoopingVideoBackground::worker_finished() noexcept {
         if (!have_next) {
             return;
         }
-        if (launch_worker(next.state, next.path)) {
+        if (launch_worker(next.state, std::move(next.file))) {
             return;
         }
         if (next.state) {
@@ -2127,9 +2134,18 @@ bool LoopingVideoBackground::start(
     const std::wstring& path,
     HWND notification_window,
     UINT notification_message) {
+    return start(
+        open_stable_local_media_file(path),
+        notification_window,
+        notification_message);
+}
+
+bool LoopingVideoBackground::start(
+    StableMediaFileRef file,
+    HWND notification_window,
+    UINT notification_message) {
     stop();
-    if (!safety::valid_media_path(path) ||
-        !notification_window || !IsWindow(notification_window) ||
+    if (!file || !notification_window || !IsWindow(notification_window) ||
         notification_message == 0 ||
         !pin_current_module_for_process() ||
         !ensure_state_retirement_lane()) {
@@ -2148,7 +2164,7 @@ bool LoopingVideoBackground::start(
         state->notification_token = next_notification_token();
         state->running.store(true);
         state_ = state;
-        if (!schedule_worker(state, path)) {
+        if (!schedule_worker(state, std::move(file))) {
             state_.reset();
             return false;
         }
@@ -2657,8 +2673,10 @@ void LoopingVideoBackground::post_notification(
 
 void LoopingVideoBackground::worker_main(
     std::shared_ptr<State> state,
-    std::wstring path) noexcept {
-    path = media_foundation_url_from_path(path);
+    StableMediaFileRef file) noexcept {
+    const std::wstring path = file
+                                  ? media_foundation_url_from_path(file->path())
+                                  : std::wstring{};
     const HRESULT com_status =
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninitialize_com = SUCCEEDED(com_status);

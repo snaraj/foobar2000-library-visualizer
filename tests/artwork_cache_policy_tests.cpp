@@ -3,9 +3,11 @@
 
 #include "../src/shared/async_delivery_policy.h"
 #include "../src/shared/artwork_cache_policy.h"
+#include "../src/shared/library_configuration.h"
 #include "../src/shared/library_artwork_size_policy.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -165,25 +167,46 @@ void test_4k_stage_artwork_bounds() {
     constexpr double scale = 1.0;
     const auto single = size_policy::stage_metrics(
         RenderMode::single_cover, width, height, scale);
-    const auto binder = size_policy::stage_metrics(
-        RenderMode::binder_flip, width, height, scale);
-    const auto flow = size_policy::stage_metrics(
-        RenderMode::cover_flow, width, height, scale);
-    const auto shelf = size_policy::stage_metrics(
-        RenderMode::shelf, width, height, scale);
+
+
+    expect(
+        size_policy::normalize_single_cover_size_percent(
+            std::numeric_limits<int>::min()) == 40 &&
+            size_policy::normalize_single_cover_size_percent(44) == 40 &&
+            size_policy::normalize_single_cover_size_percent(45) == 50 &&
+            size_policy::normalize_single_cover_size_percent(95) == 100 &&
+            size_policy::normalize_single_cover_size_percent(
+                std::numeric_limits<int>::max()) == 100,
+        "Single Cover size normalization clamps and snaps to seven presets");
+
+    double previous_extent = 0.0;
+    for (const int percent : size_policy::single_cover_size_percent) {
+        const double extent = size_policy::single_cover_display_extent(
+            single.cover_extent_px, percent);
+        const double expected = percent == 100
+                                    ? single.cover_extent_px
+                                    : single.cover_extent_px * percent / 100.0;
+        expect(
+            std::isfinite(extent) && extent > previous_extent &&
+                std::abs(extent - expected) <= 0.000001,
+            "all seven Single Cover display sizes are exact and monotonic");
+        previous_extent = extent;
+    }
+    expect(
+        size_policy::single_cover_display_extent(
+            single.cover_extent_px, 100) == single.cover_extent_px &&
+            size_policy::single_cover_display_extent(
+                std::numeric_limits<double>::quiet_NaN(), 100) == 0.0 &&
+            size_policy::single_cover_display_extent(
+                std::numeric_limits<double>::infinity(), 40) == 0.0,
+        "maximum display size preserves decode geometry and hostile extents fail closed");
     const auto mosaic = size_policy::stage_metrics(
         RenderMode::mosaic_wall, width, height, scale);
 
     expect(
         single.cover_extent_px == 1056.0 &&
-            flow.cover_extent_px == 1062.0 &&
-            shelf.cover_extent_px == 960.0,
-        "4K single, flow, and shelf requests match their maximum rendered cards");
-    expect(
-        binder.cover_extent_px > 512.0 &&
-            binder.cover_extent_px < 514.0 &&
-            binder.columns == 2U && binder.rows == 2U,
-        "4K binder requests match one 2x2 pocket rather than the page");
+            single.columns == 1U && single.rows == 1U,
+        "4K Single Cover requests match its maximum rendered card");
     expect(
         mosaic.columns == 8U && mosaic.rows == 2U &&
             mosaic.cover_extent_px > 472.0 &&
@@ -664,6 +687,83 @@ void test_generation_and_stale_results() {
     expect(other_size != key, "size bucket participates in cache key");
 }
 
+void run_lru_scalability_profile() {
+    using namespace policy;
+
+    constexpr auto configured_default_entries = static_cast<std::size_t>(
+        samuel::library_visualizer::configuration_policy::
+            artwork_cache_entries.fallback);
+    constexpr auto configured_maximum_entries = static_cast<std::size_t>(
+        samuel::library_visualizer::configuration_policy::
+            artwork_cache_entries.maximum);
+
+    struct Result final {
+        bool valid = true;
+        double microseconds_per_pair = 0.0;
+    };
+    const auto measure = [](std::size_t entry_count,
+                            std::uint64_t budget,
+                            std::size_t iterations) {
+        std::vector<ResidentEntryView> residents(entry_count);
+        for (std::size_t index = 0U; index < entry_count; ++index) {
+            residents[index] = {
+                static_cast<std::uint64_t>(index + 1U),
+                bytes_per_mebibyte / 2U,
+                static_cast<std::uint64_t>(
+                    (index * 48'271U) % entry_count),
+                false};
+        }
+        Result result;
+        const auto begin = std::chrono::steady_clock::now();
+        for (std::size_t iteration = 0U;
+             iteration < iterations;
+             ++iteration) {
+            const auto admission = plan_lru_admission(
+                residents,
+                bytes_per_mebibyte / 2U,
+                budget,
+                entry_count);
+            const auto trim = plan_lru_trim(
+                residents,
+                budget,
+                entry_count - 1U);
+            result.valid =
+                result.valid && admission.admit && trim.satisfied &&
+                admission.eviction_indices.size() == 1U &&
+                trim.eviction_indices.size() == 1U &&
+                admission.eviction_indices.front() ==
+                    trim.eviction_indices.front();
+        }
+        const auto elapsed = std::chrono::duration<double, std::micro>(
+            std::chrono::steady_clock::now() - begin)
+                                 .count();
+        result.microseconds_per_pair =
+            iterations == 0U ? 0.0 : elapsed / iterations;
+        return result;
+    };
+
+    constexpr std::size_t default_iterations = 128U;
+    constexpr std::size_t maximum_iterations = 32U;
+    const auto defaults = measure(
+        configured_default_entries, default_budget_bytes, default_iterations);
+    const auto maximum = measure(
+        configured_maximum_entries, maximum_budget_bytes, maximum_iterations);
+    expect(
+        defaults.valid && maximum.valid,
+        "default and maximum LRU plans preserve exact deterministic victims");
+    std::cout
+        << "cache_lru_profile=default-and-maximum"
+        << " default_entries=" << configured_default_entries
+        << " maximum_entries=" << configured_maximum_entries
+        << " default_plan_pairs=" << default_iterations
+        << " maximum_plan_pairs=" << maximum_iterations
+        << " default_us_per_pair=" << defaults.microseconds_per_pair
+        << " maximum_us_per_pair=" << maximum.microseconds_per_pair
+        << " status="
+        << (defaults.valid && maximum.valid ? "pass" : "fail")
+        << '\n';
+}
+
 } // namespace
 
 int main() {
@@ -674,6 +774,7 @@ int main() {
     test_lru_trim();
     test_pending_queue_admission();
     test_generation_and_stale_results();
+    run_lru_scalability_profile();
 
     if (failures != 0) {
         std::cerr << failures << " of " << assertions

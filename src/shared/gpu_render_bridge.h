@@ -31,6 +31,15 @@ struct GpuUploadStatistics final {
     std::uint64_t uploaded_bytes = 0U;
 };
 
+#if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+struct GpuLookupStatistics final {
+    std::uint64_t prepared_admission_probes = 0U;
+    std::uint64_t resident_admission_probes = 0U;
+    std::uint64_t prepared_resolve_probes = 0U;
+    std::uint64_t resident_resolve_probes = 0U;
+};
+#endif
+
 // Per-frame admission guard for the unique source bitmaps that must remain
 // resident together. The cache has the same hard limits, but admitting the
 // complete working set before BeginDraw prevents alternating oversized
@@ -68,7 +77,7 @@ private:
 // never grows the cache with obsolete frames. No GetDC/GDI interop occurs.
 class GpuRenderBridge final {
 public:
-    GpuRenderBridge() = default;
+    GpuRenderBridge() noexcept;
     ~GpuRenderBridge();
 
     GpuRenderBridge(const GpuRenderBridge&) = delete;
@@ -86,6 +95,12 @@ public:
     bool prepare_frame_resources(
         UINT pixel_width,
         UINT pixel_height) noexcept;
+    // Query after prepare_frame_resources() and before begin_frame(). A
+    // partial invalidation cannot preserve pixels when this preparation
+    // created, resized, or recreated the HWND target, so the caller must
+    // compose one complete coherent scene.
+    bool prepared_frame_requires_full_redraw(
+        const D2D1_RECT_F* dirty_pixels) const noexcept;
     bool prepare_bitmap(
         const Gdiplus::Bitmap* source,
         std::uint64_t content_revision,
@@ -102,7 +117,10 @@ public:
     ID2D1RenderTarget* target() const noexcept {
         return target_.Get();
     }
-    bool end_frame() noexcept;
+    // logical_frame_complete describes the complete application scene, not
+    // merely Direct2D's EndDraw result. A rejected logical frame drops the
+    // target domain so it can never become the retained incumbent.
+    bool end_frame(bool logical_frame_complete = true) noexcept;
 
     bool draw_bitmap(
         const Gdiplus::Bitmap* source,
@@ -163,6 +181,18 @@ public:
     }
 
 #if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
+    std::size_t cached_bitmap_capacity_for_test() const noexcept {
+        return bitmap_cache_.capacity();
+    }
+    std::size_t prepared_bitmap_capacity_for_test() const noexcept {
+        return prepared_bitmaps_.capacity();
+    }
+    GpuLookupStatistics lookup_statistics_for_test() const noexcept {
+        return lookup_statistics_;
+    }
+    void reset_lookup_statistics_for_test() noexcept {
+        lookup_statistics_ = {};
+    }
     void fail_next_hardware_target_creation_for_test() noexcept {
         fail_next_hardware_target_creation_ = true;
     }
@@ -258,6 +288,7 @@ private:
     UINT prepared_pixel_height_ = 0U;
 #if defined(SAMUEL_GPU_RENDER_BRIDGE_TESTING)
     bool fail_next_hardware_target_creation_ = false;
+    GpuLookupStatistics lookup_statistics_{};
     bool fail_next_bitmap_creation_ = false;
     bool fail_next_bitmap_upload_ = false;
     std::uint64_t hardware_target_attempt_count_ = 0U;

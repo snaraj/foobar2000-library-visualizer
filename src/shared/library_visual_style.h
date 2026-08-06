@@ -20,7 +20,6 @@ inline constexpr int row_breathing_percent = 10;
 inline constexpr float artwork_top_inset_dip = 8.0f;
 inline constexpr float single_cover_horizontal_reserve_dip = 40.0f;
 inline constexpr float single_cover_vertical_reserve_dip = 24.0f;
-inline constexpr int excess_trailing_space_retention_percent = 15;
 
 struct Color final {
     std::uint8_t alpha = 255U;
@@ -69,60 +68,9 @@ inline float dpi_scale(int dpi_percent) noexcept {
            100.0f;
 }
 
-// Tall portrait panels can leave a large width-limited tail below Spotlight
-// artwork. Reclaim 85% of only that excess while preserving the 24-DIP
-// vertical reserve used by the renderer. Height-limited and alternate modes
-// remain unchanged, as do malformed/tiny inputs.
-inline int compact_artwork_region_height_px(
-    RenderMode mode,
-    int panel_width_px,
-    int requested_height_px,
-    int dpi_percent) noexcept {
-    const int width = std::max(0, panel_width_px);
-    const int requested = std::max(0, requested_height_px);
-    if (mode != RenderMode::single_cover ||
-        width == 0 || requested == 0) {
-        return requested;
-    }
-
-    const float scale = dpi_scale(dpi_percent);
-    const float horizontal_reserve =
-        single_cover_horizontal_reserve_dip * scale;
-    const float vertical_reserve =
-        single_cover_vertical_reserve_dip * scale;
-    const float content_height = std::max(
-        0.0f,
-        std::min(
-            static_cast<float>(width) - horizontal_reserve,
-            static_cast<float>(requested) - vertical_reserve));
-    const float free_space = std::max(
-        0.0f,
-        static_cast<float>(requested) - content_height);
-    const float minimum_free_space = std::min(
-        static_cast<float>(requested),
-        vertical_reserve);
-    const float excess =
-        std::max(0.0f, free_space - minimum_free_space);
-    const float compact = std::min(
-        static_cast<float>(requested),
-        content_height + minimum_free_space +
-            excess *
-                static_cast<float>(
-                    excess_trailing_space_retention_percent) /
-                100.0f);
-    if (!std::isfinite(compact) || compact <= 0.0f) {
-        return 0;
-    }
-    return std::clamp(
-        static_cast<int>(std::lround(compact)),
-        1,
-        requested);
-}
-
-// All five modes use the same top-biased content origin. Shelf retains its
-// baseline below the covers; binder/mosaic retain their internal layouts.
-// The helper clamps the inset to remaining space, so tiny panels never push
-// content outside the stage.
+// Both presentations use the same top-biased content origin. The helper
+// clamps the inset to remaining space, so tiny panels never push content
+// outside the stage.
 inline float artwork_content_y(
     RenderMode mode,
     float stage_y,

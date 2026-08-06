@@ -179,7 +179,7 @@ struct MediaSlot {
 };
 
 bool decode_raster(
-    const std::wstring& path,
+    const std::vector<BYTE>& bytes,
     BackgroundMediaType type,
     MediaSlot& output) {
     MediaSlot candidate;
@@ -187,19 +187,19 @@ bool decode_raster(
     switch (type) {
     case BackgroundMediaType::animated_gif:
         candidate.gif = std::make_unique<AnimatedGif>();
-        if (!candidate.gif->load(path)) {
+        if (!candidate.gif->load_memory(bytes.data(), bytes.size())) {
             return false;
         }
         break;
     case BackgroundMediaType::wic_image:
         candidate.wic = std::make_unique<AnimatedWicBackground>();
-        if (!candidate.wic->load(path)) {
+        if (!candidate.wic->load_memory(bytes.data(), bytes.size())) {
             return false;
         }
         break;
     case BackgroundMediaType::still_image:
         candidate.still = std::make_unique<StillImageBackground>();
-        if (!candidate.still->load(path)) {
+        if (!candidate.still->load_memory(bytes.data(), bytes.size())) {
             return false;
         }
         break;
@@ -273,19 +273,22 @@ BackgroundRasterCache::prepare_file(
     const std::wstring& path) noexcept {
     Preparation output;
     try {
-        output.type = probe_background_media_file(path);
+        auto file = open_stable_local_media_file(path);
+        std::vector<BYTE> raster_bytes;
+        output.type = probe_background_media_file(
+            file, &raster_bytes);
         if (output.type == BackgroundMediaType::unsupported) {
             return output;
         }
-        output.path = path;
         if (output.type == BackgroundMediaType::video) {
+            output.file = std::move(file);
             output.prepared = true;
             return output;
         }
 
         auto raster = std::make_unique<BackgroundRasterCache>();
         MediaSlot slot;
-        if (!decode_raster(path, output.type, slot) ||
+        if (!decode_raster(raster_bytes, output.type, slot) ||
             !slot.valid()) {
             return output;
         }
@@ -306,7 +309,7 @@ bool BackgroundRasterCache::start_prepared_video(
     try {
         if (!preparation.ready() ||
             preparation.type != BackgroundMediaType::video ||
-            preparation.path.empty()) {
+            !preparation.file) {
             return false;
         }
         if (!impl_) {
@@ -317,7 +320,7 @@ bool BackgroundRasterCache::start_prepared_video(
         candidate->video =
             std::make_unique<LoopingVideoBackground>();
         if (!candidate->video->start(
-                preparation.path,
+                preparation.file,
                 notification_window,
                 notification_message)) {
             impl_->last_load_failed = true;

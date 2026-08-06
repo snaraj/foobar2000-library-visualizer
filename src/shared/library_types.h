@@ -24,13 +24,8 @@ inline constexpr double max_album_seconds = 366.0 * 24.0 * 60.0 * 60.0;
 
 enum class RenderMode : std::int32_t {
     single_cover = 0,
-    binder_flip = 1,
-    cover_flow = 2,
-    shelf = 3,
     mosaic_wall = 4,
 };
-
-inline constexpr std::int32_t render_mode_count = 5;
 
 enum class SelectionFollowMode : std::int32_t {
     library_selection = 0,

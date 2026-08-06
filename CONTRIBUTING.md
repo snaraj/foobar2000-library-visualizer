@@ -23,7 +23,7 @@ into the UI thread or paint path.
 - Build snapshots off the main thread; publish immutable snapshots only after a
   complete generation is ready.
 - Hydrate library-wide metadata with complete, at-most-4,096-handle
-  `metadb_v2::queryMulti` windows. Observe cancellation between SDK calls,
+  `metadb_v2::queryMulti_` windows. Observe cancellation between SDK calls,
   accept arbitrary callback order by local index, consume each complete window
   in original source order, and require full callback coverage before
   publication. Do not use zero-argument `get_info_ref()` /
@@ -35,10 +35,22 @@ into the UI thread or paint path.
   remain the foreground authority in every presentation mode. Route by bounded
   file signature, not extension.
 - Render only virtual rows and the policy-bounded artwork working set.
+- Keep both vertical region-splitter previews O(1) and frame-coalesced.
+  Search-surface pointer motion may repaint only toolbar/virtual-row geometry;
+  persistence, selection reveal, and one bounded artwork-working-set refresh
+  happen on release. Column-separator drag is table-only, preserves responsive
+  hidden-column preferences, and commits one bounded profile without artwork,
+  library, projection, media, budget, or timer work.
 - Keep GPU frame admission and lookup in the fixed-storage row/class,
   bitmap-identity, and bitmap/revision indexes. Do not reintroduce per-frame
   vector scans, quadratic bitmap deduplication, or paint-time map allocation.
-- Retain the last coherent frame/state while asynchronous operations update.
+- Retain coherent immutable library/projection state while asynchronous
+  operations update. Backdrop and palette authority remain strict. Single Cover
+  may retain exactly one same-library foreground owner until the selected cover
+  is resident; library change or Mosaic presentation clears it without creating
+  another decode, request class, or GPU-budget entry.
+- Keep hovered-title marquee state to one overflowing album cell and one dirty
+  row. Measure outside paint and park its timer immediately when ineligible.
 - Forward unknown, Ctrl, Alt, and Shift key combinations to foobar2000's
   shortcut manager.
 - Keep expanded-album header, focused track, virtual scroll origin, paint,
@@ -46,9 +58,10 @@ into the UI thread or paint path.
 - Treat every keyboard selection as authoritative immediately.
   Coalesce bounded dirty-region presentation on the frame scheduler and
   publish the latest complete album on the fixed, non-restarting 64 ms handoff
-  boundary. Keep only palette and artwork work on the latest-wins 240 ms
+  boundary. Request only the latest selected cover on that same boundary. Keep
+  palette and the complete artwork-prefetch set on the latest-wins 240 ms
   settled-navigation boundary; never discard input to make a burst appear
-  faster.
+  faster or expose a blank Single Cover.
 - An empty search query is the full-library identity projection. Final
   `Backspace`, `Ctrl+A` then `Delete`, `Esc`, and programmatic clear paths must
   bypass debounce, restore a stable anchor, and preserve only a still-valid
@@ -71,8 +84,8 @@ into the UI thread or paint path.
   geometry changes.
 - For cache/artwork changes, test byte budget, entry budget, request priority,
   stale generations, and missing artwork.
-- For configuration changes, preserve v1 and v2 decoding, document the
-  append-only migration, and test truncated/hostile payloads.
+- For configuration changes, preserve every supported prior version, document
+  the append-only migration, and test truncated/hostile payloads.
 - For visual behavior, provide screenshots and manual verification sizes/scales.
 - For interaction changes, cover sustained rapid `Up`/`Down` bursts, immediate
   selection identity, bounded viewport convergence, and empty-query restoration
@@ -80,6 +93,9 @@ into the UI thread or paint path.
 - For media behavior, prove production decoders with self-contained tiny
   fixtures and optionally rerun the fixture script against a local real-media
   corpus. A changed extension is not evidence of a changed format.
+- Regenerate bundled media only with `scripts/generate-media-fixtures.ps1` and
+  its pinned LGPL FFmpeg build. Review the generator, `SHA256SUMS.txt`, byte
+  sizes, provenance note, and production media gate as one atomic change.
 - For a dependency or asset, include licensing and explain why the existing
   native dependency policy is insufficient.
 
@@ -89,12 +105,15 @@ into the UI thread or paint path.
 .\scripts\test-layouts.ps1 -Configuration Release
 .\scripts\test-media-fixtures.ps1 -Configuration Release `
   -FixtureDirectory C:\path\to\media
-.\scripts\build-and-package.ps1 -Configuration Release -Clean
+.\scripts\build-and-package.ps1 -Configuration Release -Clean -SkipTests
 .\scripts\audit-package.ps1 -Configuration Release
 ```
 
 The explicit fixture directory is an optional supplemental gate; the default
 test runner already exercises self-contained production media fixtures.
+`-SkipTests` prevents the clean packaging phase from rerunning the complete
+suite that the first command already passed; omit it only when invoking the
+package script as a standalone build-and-test entry point.
 Include command output, the assertion totals from the actual run, manual
 foobar2000 test sizes/scales, package SHA-256, and any remaining known release
 exceptions. Review the package-audit caveats in `docs/testing-and-release.md`.

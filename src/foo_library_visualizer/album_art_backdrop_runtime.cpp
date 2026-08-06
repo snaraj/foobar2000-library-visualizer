@@ -4,17 +4,11 @@
 #include "pch.h"
 #include "album_art_backdrop_runtime.h"
 
-#include <objidl.h>
-#include <shlwapi.h>
-
-#include <algorithm>
 #include <condition_variable>
-#include <cstring>
 #include <deque>
 #include <mutex>
 #include <thread>
 #include <utility>
-#include <vector>
 
 namespace samuel::fb2kui {
 
@@ -26,266 +20,14 @@ namespace {
 struct BackdropRequest {
     backdrop_policy::Key key{};
     fb2k::memBlockRef encoded_owner;
+    AlbumArtBackdropPixelOwner pixel_owner;
+    AlbumArtBackdropSourceKind source_kind =
+        AlbumArtBackdropSourceKind::none;
 };
 
 constexpr std::size_t max_owner_queue = 64U;
 constexpr std::size_t max_retire_queue = 64U;
 
-std::unique_ptr<Gdiplus::Bitmap> make_working_copy(
-    Gdiplus::Image* source) {
-    if (!source || source->GetLastStatus() != Gdiplus::Ok ||
-        source->GetWidth() == 0U || source->GetHeight() == 0U) {
-        return {};
-    }
-    const auto size = backdrop_policy::working_size(
-        source->GetWidth(), source->GetHeight());
-    if (!size.valid()) {
-        return {};
-    }
-    const int width = static_cast<int>(size.width);
-    const int height = static_cast<int>(size.height);
-    auto result = std::make_unique<Gdiplus::Bitmap>(
-        width, height, PixelFormat32bppPARGB);
-    if (!result || result->GetLastStatus() != Gdiplus::Ok) {
-        return {};
-    }
-    Gdiplus::Graphics graphics(result.get());
-    graphics.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-    graphics.SetInterpolationMode(
-        Gdiplus::InterpolationModeHighQualityBicubic);
-    if (graphics.DrawImage(
-            source,
-            Gdiplus::Rect(0, 0, width, height),
-            0,
-            0,
-            static_cast<INT>(source->GetWidth()),
-            static_cast<INT>(source->GetHeight()),
-            Gdiplus::UnitPixel) != Gdiplus::Ok) {
-        return {};
-    }
-    return result;
-}
-
-void box_blur_horizontal(
-    const std::vector<std::uint32_t>& source,
-    std::vector<std::uint32_t>& destination,
-    int width,
-    int height,
-    int radius) noexcept {
-    const int diameter = radius * 2 + 1;
-    for (int y = 0; y < height; ++y) {
-        std::uint64_t alpha = 0U;
-        std::uint64_t red = 0U;
-        std::uint64_t green = 0U;
-        std::uint64_t blue = 0U;
-        const auto sample = [&](int x) noexcept {
-            return source[
-                static_cast<std::size_t>(y) *
-                    static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(
-                    std::clamp(x, 0, width - 1))];
-        };
-        const auto add = [&](std::uint32_t pixel) noexcept {
-            alpha += (pixel >> 24U) & 0xffU;
-            red += (pixel >> 16U) & 0xffU;
-            green += (pixel >> 8U) & 0xffU;
-            blue += pixel & 0xffU;
-        };
-        const auto subtract = [&](std::uint32_t pixel) noexcept {
-            alpha -= (pixel >> 24U) & 0xffU;
-            red -= (pixel >> 16U) & 0xffU;
-            green -= (pixel >> 8U) & 0xffU;
-            blue -= pixel & 0xffU;
-        };
-        for (int x = -radius; x <= radius; ++x) {
-            add(sample(x));
-        }
-        for (int x = 0; x < width; ++x) {
-            destination[
-                static_cast<std::size_t>(y) *
-                    static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(x)] =
-                (static_cast<std::uint32_t>(
-                     alpha / static_cast<std::uint64_t>(diameter))
-                 << 24U) |
-                (static_cast<std::uint32_t>(
-                     red / static_cast<std::uint64_t>(diameter))
-                 << 16U) |
-                (static_cast<std::uint32_t>(
-                     green / static_cast<std::uint64_t>(diameter))
-                 << 8U) |
-                static_cast<std::uint32_t>(
-                    blue / static_cast<std::uint64_t>(diameter));
-            subtract(sample(x - radius));
-            add(sample(x + radius + 1));
-        }
-    }
-}
-
-void box_blur_vertical(
-    const std::vector<std::uint32_t>& source,
-    std::vector<std::uint32_t>& destination,
-    int width,
-    int height,
-    int radius) noexcept {
-    const int diameter = radius * 2 + 1;
-    for (int x = 0; x < width; ++x) {
-        std::uint64_t alpha = 0U;
-        std::uint64_t red = 0U;
-        std::uint64_t green = 0U;
-        std::uint64_t blue = 0U;
-        const auto sample = [&](int y) noexcept {
-            return source[
-                static_cast<std::size_t>(
-                    std::clamp(y, 0, height - 1)) *
-                    static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(x)];
-        };
-        const auto add = [&](std::uint32_t pixel) noexcept {
-            alpha += (pixel >> 24U) & 0xffU;
-            red += (pixel >> 16U) & 0xffU;
-            green += (pixel >> 8U) & 0xffU;
-            blue += pixel & 0xffU;
-        };
-        const auto subtract = [&](std::uint32_t pixel) noexcept {
-            alpha -= (pixel >> 24U) & 0xffU;
-            red -= (pixel >> 16U) & 0xffU;
-            green -= (pixel >> 8U) & 0xffU;
-            blue -= pixel & 0xffU;
-        };
-        for (int y = -radius; y <= radius; ++y) {
-            add(sample(y));
-        }
-        for (int y = 0; y < height; ++y) {
-            destination[
-                static_cast<std::size_t>(y) *
-                    static_cast<std::size_t>(width) +
-                static_cast<std::size_t>(x)] =
-                (static_cast<std::uint32_t>(
-                     alpha / static_cast<std::uint64_t>(diameter))
-                 << 24U) |
-                (static_cast<std::uint32_t>(
-                     red / static_cast<std::uint64_t>(diameter))
-                 << 16U) |
-                (static_cast<std::uint32_t>(
-                     green / static_cast<std::uint64_t>(diameter))
-                 << 8U) |
-                static_cast<std::uint32_t>(
-                    blue / static_cast<std::uint64_t>(diameter));
-            subtract(sample(y - radius));
-            add(sample(y + radius + 1));
-        }
-    }
-}
-
-bool blur_bitmap(
-    Gdiplus::Bitmap& bitmap,
-    int blur_percent) noexcept {
-    const int radius =
-        backdrop_policy::blur_radius_pixels(blur_percent);
-    if (radius == 0) {
-        return true;
-    }
-    const int width = static_cast<int>(bitmap.GetWidth());
-    const int height = static_cast<int>(bitmap.GetHeight());
-    if (width <= 0 || height <= 0) {
-        return false;
-    }
-    Gdiplus::BitmapData locked{};
-    const Gdiplus::Rect bounds(0, 0, width, height);
-    if (bitmap.LockBits(
-            &bounds,
-            Gdiplus::ImageLockModeRead |
-                Gdiplus::ImageLockModeWrite,
-            PixelFormat32bppPARGB,
-            &locked) != Gdiplus::Ok ||
-        !locked.Scan0 || locked.Stride == 0) {
-        return false;
-    }
-    bool success = false;
-    try {
-        const auto count =
-            static_cast<std::size_t>(width) *
-            static_cast<std::size_t>(height);
-        std::vector<std::uint32_t> pixels(count);
-        std::vector<std::uint32_t> scratch(count);
-        const auto row = [&](int y) noexcept {
-            // Scan0 is the logical first row. Signed stepping handles either
-            // positive or negative GDI+ stride without changing orientation.
-            return static_cast<std::uint8_t*>(locked.Scan0) +
-                   static_cast<std::ptrdiff_t>(y) *
-                       static_cast<std::ptrdiff_t>(locked.Stride);
-        };
-        for (int y = 0; y < height; ++y) {
-            std::memcpy(
-                pixels.data() +
-                    static_cast<std::size_t>(y) *
-                        static_cast<std::size_t>(width),
-                row(y),
-                static_cast<std::size_t>(width) *
-                    sizeof(std::uint32_t));
-        }
-        for (int pass = 0; pass < 3; ++pass) {
-            box_blur_horizontal(
-                pixels, scratch, width, height, radius);
-            box_blur_vertical(
-                scratch, pixels, width, height, radius);
-        }
-        for (int y = 0; y < height; ++y) {
-            std::memcpy(
-                row(y),
-                pixels.data() +
-                    static_cast<std::size_t>(y) *
-                        static_cast<std::size_t>(width),
-                static_cast<std::size_t>(width) *
-                    sizeof(std::uint32_t));
-        }
-        success = true;
-    } catch (...) {
-    }
-    bitmap.UnlockBits(&locked);
-    return success;
-}
-
-std::unique_ptr<Gdiplus::Bitmap> prepare_backdrop(
-    const fb2k::memBlockRef& encoded_owner,
-    int blur_percent) {
-    if (encoded_owner.is_empty() ||
-        encoded_owner->size() == 0U ||
-        encoded_owner->size() >
-            backdrop_policy::maximum_encoded_bytes ||
-        encoded_owner->size() >
-            static_cast<std::size_t>(UINT_MAX)) {
-        return {};
-    }
-    struct StreamRelease {
-        void operator()(IStream* value) const noexcept {
-            if (value) {
-                value->Release();
-            }
-        }
-    };
-    std::unique_ptr<IStream, StreamRelease> stream(
-        SHCreateMemStream(
-            static_cast<const BYTE*>(encoded_owner->data()),
-            static_cast<UINT>(encoded_owner->size())));
-    if (!stream) {
-        return {};
-    }
-    std::unique_ptr<Gdiplus::Bitmap> source(
-        Gdiplus::Bitmap::FromStream(stream.get()));
-    if (!source ||
-        source->GetLastStatus() != Gdiplus::Ok ||
-        !backdrop_policy::source_size_allowed(
-            source->GetWidth(), source->GetHeight())) {
-        return {};
-    }
-    auto result = make_working_copy(source.get());
-    if (!result || !blur_bitmap(*result, blur_percent)) {
-        return {};
-    }
-    return result;
-}
 
 } // namespace
 
@@ -431,9 +173,26 @@ private:
                 result =
                     std::make_shared<PreparedAlbumArtBackdrop>();
                 result->key = request->key;
-                result->bitmap = prepare_backdrop(
-                    request->encoded_owner,
-                    request->key.blur_percent);
+                result->source_kind = request->source_kind;
+                AlbumArtBackdropImagePreparation preparation;
+                if (request->source_kind ==
+                    AlbumArtBackdropSourceKind::encoded) {
+                    preparation =
+                        prepare_album_art_backdrop_encoded(
+                            request->encoded_owner->data(),
+                            request->encoded_owner->size(),
+                            request->key.blur_percent);
+                } else if (
+                    request->source_kind ==
+                    AlbumArtBackdropSourceKind::pixels) {
+                    preparation =
+                        prepare_album_art_backdrop_pixels(
+                            request->pixel_owner,
+                            request->key.blur_percent);
+                }
+                result->bitmap = std::move(preparation.bitmap);
+                result->working_owner =
+                    std::move(preparation.working_owner);
                 result->prepared = result->bitmap != nullptr;
             } catch (...) {
                 if (result) {
@@ -591,17 +350,45 @@ void AlbumArtBackdropRuntime::set_completion(
     }
 }
 
-bool AlbumArtBackdropRuntime::request(
+bool AlbumArtBackdropRuntime::request_encoded(
     Key key,
     fb2k::memBlockRef encoded_owner) noexcept {
-    const auto state = state_;
-    key.blur_percent =
-        backdrop_policy::normalize_percent(key.blur_percent);
-    if (!state || !backdrop_policy::valid(key) ||
-        encoded_owner.is_empty() ||
+    if (encoded_owner.is_empty() ||
         encoded_owner->size() == 0U ||
         encoded_owner->size() >
             backdrop_policy::maximum_encoded_bytes) {
+        return false;
+    }
+    return submit_request(
+        key, std::move(encoded_owner), {});
+}
+
+bool AlbumArtBackdropRuntime::request_pixels(
+    Key key,
+    AlbumArtBackdropPixelOwner pixel_owner) noexcept {
+    if (!pixel_owner || !pixel_owner->valid()) {
+        return false;
+    }
+    return submit_request(
+        key, {}, std::move(pixel_owner));
+}
+
+bool AlbumArtBackdropRuntime::submit_request(
+    Key key,
+    fb2k::memBlockRef encoded_owner,
+    AlbumArtBackdropPixelOwner pixel_owner) noexcept {
+    const auto state = state_;
+    key.blur_percent =
+        backdrop_policy::normalize_percent(key.blur_percent);
+    const bool has_encoded =
+        !encoded_owner.is_empty() &&
+        encoded_owner->size() > 0U &&
+        encoded_owner->size() <=
+            backdrop_policy::maximum_encoded_bytes;
+    const bool has_pixels =
+        pixel_owner && pixel_owner->valid();
+    if (!state || !backdrop_policy::valid(key) ||
+        has_encoded == has_pixels) {
         return false;
     }
 
@@ -611,8 +398,12 @@ bool AlbumArtBackdropRuntime::request(
     try {
         request = std::make_shared<BackdropRequest>();
         request->key = key;
-        request->encoded_owner =
-            std::move(encoded_owner);
+        request->encoded_owner = std::move(encoded_owner);
+        request->pixel_owner = std::move(pixel_owner);
+        request->source_kind =
+            has_encoded
+                ? AlbumArtBackdropSourceKind::encoded
+                : AlbumArtBackdropSourceKind::pixels;
         bool submitted = false;
         {
             std::lock_guard<std::mutex> lock(state->mutex);
@@ -641,7 +432,6 @@ bool AlbumArtBackdropRuntime::request(
         return false;
     }
 }
-
 void AlbumArtBackdropRuntime::cancel() noexcept {
     const auto state = state_;
     if (!state) {

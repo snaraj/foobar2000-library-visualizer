@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "library_table_interaction_policy.h"
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -81,23 +83,31 @@ struct ColumnLayout {
     bool show_tracks = false;
 };
 
+inline constexpr int minimum_toolbar_height_dip = 32;
+inline constexpr int maximum_toolbar_height_dip = 96;
+inline constexpr int default_toolbar_height_dip = 36;
+inline constexpr int search_toolbar_vertical_gap_dip = 4;
+
 // Input values are normalized rather than trusted. artwork_percent is always
 // constrained to 20..85; DPI is always constrained to 50..400 percent.
 struct Options {
     int artwork_percent = 55;
-    // Optional, derived UI cap for reclaiming unused artwork-stage height.
-    // INT_MAX preserves the public percentage split exactly. This is not a
-    // persisted setting: presentation policy may provide a smaller physical
-    // pixel cap after measuring the selected render mode.
-    int artwork_region_height_cap_px =
-        std::numeric_limits<int>::max();
     int artwork_table_gap_dip = 0;
-    int toolbar_height_dip = 42;
+    int toolbar_height_dip = default_toolbar_height_dip;
     int column_header_height_dip = 34;
     int row_height_dip = 44;
     int thumbnail_width_dip = 56;
     int horizontal_padding_dip = 12;
     int column_gap_dip = 8;
+    // User visibility gates are combined with responsive breakpoints before
+    // any gaps, width budgets, bands, hit targets, or drag policy are built.
+    bool show_thumbnail = true;
+    bool show_year = true;
+    bool show_tracks = true;
+    // Zero preserves the exact legacy responsive widths. A nonzero value is
+    // the compact five-column profile committed by direct header dragging.
+    std::uint64_t column_width_profile =
+        table_interaction_policy::automatic_width_profile;
 };
 
 struct Layout {
@@ -119,6 +129,8 @@ struct Layout {
 
 enum class HitRegion : std::uint8_t {
     none,
+    splitter,
+    toolbar_splitter,
     artwork,
     browser_background,
     column_header,
@@ -135,6 +147,13 @@ struct HitResult {
     HitRegion region = HitRegion::none;
     ColumnId column = ColumnId::none;
     std::size_t row = no_row;
+};
+
+struct ColumnSeparatorHit {
+    bool hit = false;
+    ColumnId left = ColumnId::none;
+    ColumnId right = ColumnId::none;
+    int boundary_x = 0;
 };
 
 struct WheelResult {
@@ -280,6 +299,10 @@ inline void calculate_columns(
     const Options& options) noexcept {
     auto& columns = layout.columns;
     set_column_visibility(layout.breakpoint, columns);
+    columns.show_thumbnail =
+        columns.show_thumbnail && options.show_thumbnail;
+    columns.show_year = columns.show_year && options.show_year;
+    columns.show_tracks = columns.show_tracks && options.show_tracks;
     const auto client_width = layout.client.width;
     const auto desired_padding =
         scaled_dip(options.horizontal_padding_dip, layout.dpi_percent);
@@ -348,13 +371,35 @@ inline void calculate_columns(
 
     const auto flexible_space =
         std::max(0, column_space - fixed_budget);
-    const auto artist_width = columns.show_artist
-                                  ? percent_of(flexible_space, 38)
-                                  : 0;
-    const auto album_width = columns.show_album
-                                 ? flexible_space - artist_width
-                                 : 0;
+    auto artist_width = columns.show_artist
+                            ? percent_of(flexible_space, 38)
+                            : 0;
+    auto album_width = columns.show_album
+                           ? flexible_space - artist_width
+                           : 0;
 
+
+    if (table_interaction_policy::normalize_width_profile(
+            options.column_width_profile) !=
+        table_interaction_policy::automatic_width_profile) {
+        const table_interaction_policy::Visibility visibility{{
+            columns.show_thumbnail,
+            columns.show_artist,
+            columns.show_album,
+            columns.show_year,
+            columns.show_tracks}};
+        const auto resolved =
+            table_interaction_policy::resolve_widths(
+                column_space,
+                layout.dpi_percent,
+                visibility,
+                options.column_width_profile);
+        thumbnail_width = resolved.pixels[0U];
+        artist_width = resolved.pixels[1U];
+        album_width = resolved.pixels[2U];
+        year_width = resolved.pixels[3U];
+        tracks_width = resolved.pixels[4U];
+    }
     auto cursor = padding;
     auto remaining_columns = visible_count;
     auto assign = [&cursor, gap, &remaining_columns](
@@ -432,6 +477,172 @@ inline bool is_inside(const Rect& outer, const Rect& inner) noexcept {
            inner.bottom() <= outer.bottom();
 }
 
+inline constexpr int splitter_hit_height_dip = 8;
+inline constexpr int splitter_grip_width_dip = 28;
+inline constexpr int splitter_grip_height_dip = 4;
+inline constexpr int column_separator_hit_width_dip = 10;
+
+// The interaction strip is deliberately larger than its visual grip. Both
+// are derived from the published layout so painting, cursor feedback, and hit
+// testing cannot disagree about the table's top edge.
+inline Rect splitter_hit_rect(const Layout& layout) noexcept {
+    const auto width = detail::nonnegative_extent(layout.client.width);
+    const auto height = detail::nonnegative_extent(layout.client.height);
+    if (width == 0 || height == 0) {
+        return {layout.client.x, layout.client.y, 0, 0};
+    }
+    const auto requested = std::max(
+        1,
+        detail::scaled_dip(
+            splitter_hit_height_dip, layout.dpi_percent));
+    const auto strip_height = std::min(height, requested);
+    const auto boundary = detail::clamp_int(
+        layout.browser.y,
+        layout.client.y,
+        layout.client.y + height);
+    const auto y = detail::clamp_int(
+        boundary - strip_height / 2,
+        layout.client.y,
+        layout.client.y + height - strip_height);
+    return {layout.client.x, y, width, strip_height};
+}
+
+inline Rect splitter_grip_rect(const Layout& layout) noexcept {
+    const auto hit = splitter_hit_rect(layout);
+    if (hit.empty()) {
+        return {hit.x, hit.y, 0, 0};
+    }
+    const auto width = std::min(
+        hit.width,
+        std::max(
+            1,
+            detail::scaled_dip(
+                splitter_grip_width_dip, layout.dpi_percent)));
+    const auto height = std::min(
+        hit.height,
+        std::max(
+            1,
+            detail::scaled_dip(
+                splitter_grip_height_dip, layout.dpi_percent)));
+    return {
+        hit.x + (hit.width - width) / 2,
+        hit.y + (hit.height - height) / 2,
+        width,
+        height};
+}
+
+// The search toolbar owns a second top-edge splitter. Clip its full-width hit
+// strip to the browser so even degenerate hosts cannot steal artwork input.
+inline Rect toolbar_splitter_hit_rect(const Layout& layout) noexcept {
+    const auto width = detail::nonnegative_extent(layout.browser.width);
+    const auto height = detail::nonnegative_extent(layout.browser.height);
+    if (width == 0 || height == 0 || layout.toolbar.empty()) {
+        return {layout.browser.x, layout.browser.y, 0, 0};
+    }
+    const auto requested = std::max(
+        1,
+        detail::scaled_dip(
+            splitter_hit_height_dip, layout.dpi_percent));
+    const auto strip_height = std::min(height, requested);
+    const auto browser_bottom = layout.browser.y + height;
+    const auto boundary = detail::clamp_int(
+        layout.toolbar.y, layout.browser.y, browser_bottom);
+    const auto y = detail::clamp_int(
+        boundary - strip_height / 2,
+        layout.browser.y,
+        browser_bottom - strip_height);
+    return {layout.browser.x, y, width, strip_height};
+}
+
+
+// Maps pointer travel to the persisted 20..85 percentage without converting
+// an unbounded intermediate to int. Win32 coordinates fit comfortably in the
+// signed 64-bit multiplication, but the saturating branches also make the
+// helper safe for synthetic hostile tests.
+inline int shifted_artwork_percent(
+    int starting_percent,
+    std::int64_t pointer_delta_y,
+    int client_height) noexcept {
+    constexpr int minimum = 20;
+    constexpr int maximum = 85;
+    const auto starting = detail::clamp_int(
+        starting_percent, minimum, maximum);
+    if (client_height <= 0) {
+        return starting;
+    }
+
+    const auto height = static_cast<std::int64_t>(client_height);
+    constexpr auto maximum_delta =
+        std::numeric_limits<std::int64_t>::max() / 100;
+    if (pointer_delta_y >= maximum_delta) {
+        return maximum;
+    }
+    if (pointer_delta_y <= -maximum_delta) {
+        return minimum;
+    }
+    const auto scaled = pointer_delta_y * 100;
+    auto rounded = scaled / height;
+    const auto remainder = scaled % height;
+    const auto rounding_threshold = (height + 1) / 2;
+    if (remainder >= rounding_threshold) {
+        ++rounded;
+    } else if (remainder <= -rounding_threshold) {
+        --rounded;
+    }
+    if (rounded >=
+        static_cast<std::int64_t>(maximum - starting)) {
+        return maximum;
+    }
+    if (rounded <=
+        static_cast<std::int64_t>(minimum - starting)) {
+        return minimum;
+    }
+    return starting + static_cast<int>(rounded);
+}
+
+// Convert physical pointer travel back to the persisted DIP height. The
+// calculation always uses the capture baseline: downward motion shrinks the
+// toolbar, upward motion grows it, and hostile deltas saturate before the
+// signed multiplication can overflow.
+inline int shifted_toolbar_height_dip(
+    int starting_height_dip,
+    std::int64_t pointer_delta_y_px,
+    int dpi_percent) noexcept {
+    const auto starting = detail::clamp_int(
+        starting_height_dip,
+        minimum_toolbar_height_dip,
+        maximum_toolbar_height_dip);
+    const auto normalized_dpi = detail::clamp_int(
+        dpi_percent, 50, 400);
+    constexpr auto maximum_delta =
+        std::numeric_limits<std::int64_t>::max() / 100;
+    if (pointer_delta_y_px >= maximum_delta) {
+        return minimum_toolbar_height_dip;
+    }
+    if (pointer_delta_y_px <= -maximum_delta) {
+        return maximum_toolbar_height_dip;
+    }
+
+    const auto scaled = pointer_delta_y_px * 100;
+    auto rounded = scaled / normalized_dpi;
+    const auto remainder = scaled % normalized_dpi;
+    const auto rounding_threshold = (normalized_dpi + 1) / 2;
+    if (remainder >= rounding_threshold) {
+        ++rounded;
+    } else if (remainder <= -rounding_threshold) {
+        --rounded;
+    }
+    if (rounded >= static_cast<std::int64_t>(
+                       starting - minimum_toolbar_height_dip)) {
+        return minimum_toolbar_height_dip;
+    }
+    if (rounded <= static_cast<std::int64_t>(
+                       starting - maximum_toolbar_height_dip)) {
+        return maximum_toolbar_height_dip;
+    }
+    return starting - static_cast<int>(rounded);
+}
+
 // Produces a complete, non-overlapping vertical partition:
 // artwork + optional cover/table gap + browser == client height. For clients
 // at least two pixels tall, the top visual region and browser each retain at
@@ -454,13 +665,11 @@ inline Layout calculate(
         detail::clamp_int(options.artwork_percent, 20, 85);
     options.artwork_table_gap_dip =
         detail::clamp_int(options.artwork_table_gap_dip, 0, 96);
-    options.artwork_region_height_cap_px =
-        detail::clamp_int(
-            options.artwork_region_height_cap_px,
-            1,
-            std::numeric_limits<int>::max());
     options.toolbar_height_dip =
-        detail::clamp_int(options.toolbar_height_dip, 20, 96);
+        detail::clamp_int(
+            options.toolbar_height_dip,
+            minimum_toolbar_height_dip,
+            maximum_toolbar_height_dip);
     options.column_header_height_dip =
         detail::clamp_int(options.column_header_height_dip, 18, 80);
     options.row_height_dip =
@@ -483,9 +692,6 @@ inline Layout calculate(
     } else if (height >= 2) {
         artwork_region_height =
             detail::clamp_int(artwork_region_height, 1, height - 1);
-        artwork_region_height = std::min(
-            artwork_region_height,
-            options.artwork_region_height_cap_px);
     }
     const auto requested_artwork_gap =
         detail::scaled_dip(
@@ -515,8 +721,6 @@ inline Layout calculate(
     const auto ideal_header =
         detail::scaled_dip(
             options.column_header_height_dip, result.dpi_percent);
-    const auto minimum_row =
-        detail::scaled_dip(20, result.dpi_percent);
     auto toolbar_height = 0;
     auto header_height = 0;
     if (browser_height == 1) {
@@ -525,21 +729,18 @@ inline Layout calculate(
         toolbar_height = 1;
         header_height = 1;
     } else if (browser_height >= 3) {
-        if (static_cast<std::int64_t>(browser_height) >=
-            static_cast<std::int64_t>(ideal_toolbar) +
-                ideal_header + minimum_row) {
-            toolbar_height = ideal_toolbar;
-            header_height = ideal_header;
-        } else {
-            toolbar_height =
-                std::max(1, detail::percent_of(browser_height, 35));
-            header_height =
-                std::max(1, detail::percent_of(browser_height, 25));
-            if (toolbar_height + header_height >= browser_height) {
-                header_height =
-                    std::max(1, browser_height - toolbar_height - 1);
-            }
-        }
+        // Header geometry depends only on the browser, never on the requested
+        // toolbar height. A live toolbar drag can therefore invalidate exactly
+        // the rows/toolbar union while the requested height remains monotonic.
+        header_height = detail::clamp_int(
+            std::max(
+                1, detail::percent_of(browser_height, 25)),
+            1,
+            std::min(ideal_header, browser_height - 2));
+        toolbar_height = detail::clamp_int(
+            ideal_toolbar,
+            1,
+            browser_height - header_height - 1);
     }
     const auto rows_height = std::max(
         0, browser_height - toolbar_height - header_height);
@@ -570,17 +771,32 @@ inline Layout calculate(
     const auto toolbar_padding = std::min(
         detail::scaled_dip(10, result.dpi_percent),
         result.toolbar.width / 4);
-    const auto toolbar_vertical_padding = std::min(
-        detail::scaled_dip(6, result.dpi_percent),
-        result.toolbar.height / 4);
+    const auto toolbar_splitter = toolbar_splitter_hit_rect(result);
+    const auto splitter_clearance = static_cast<int>(std::clamp<std::int64_t>(
+        toolbar_splitter.bottom() - result.toolbar.y,
+        0,
+        result.toolbar.height));
+    const auto requested_toolbar_padding = detail::scaled_dip(
+        search_toolbar_vertical_gap_dip, result.dpi_percent);
+    // Clear the invisible resize strip by its actual physical-pixel extent.
+    // Odd scaled hit heights can reach one pixel farther into the toolbar
+    // than a separately rounded DIP inset.
+    const auto toolbar_top_padding = std::min(
+        result.toolbar.height,
+        std::max(requested_toolbar_padding, splitter_clearance));
+    const auto toolbar_bottom_padding = std::min(
+        requested_toolbar_padding,
+        std::max(0, result.toolbar.height - toolbar_top_padding));
     const auto toolbar_inner_x =
         result.toolbar.x + toolbar_padding;
     const auto toolbar_inner_width =
         std::max(0, result.toolbar.width - toolbar_padding * 2);
     const auto field_y =
-        result.toolbar.y + toolbar_vertical_padding;
+        result.toolbar.y + toolbar_top_padding;
     const auto field_height = std::max(
-        0, result.toolbar.height - toolbar_vertical_padding * 2);
+        0,
+        result.toolbar.height - toolbar_top_padding -
+            toolbar_bottom_padding);
     // Grouping is intentionally a right-click-only action. The toolbar keeps
     // no selector pill, leaving one predictable, full-width search surface at
     // every supported breakpoint.
@@ -632,6 +848,124 @@ inline HorizontalBand column_band(
         return {};
     }
 }
+inline table_interaction_policy::Column table_column(
+    ColumnId column) noexcept {
+    switch (column) {
+    case ColumnId::thumbnail:
+        return table_interaction_policy::Column::cover;
+    case ColumnId::artist:
+        return table_interaction_policy::Column::artist;
+    case ColumnId::album:
+        return table_interaction_policy::Column::album;
+    case ColumnId::year:
+        return table_interaction_policy::Column::year;
+    case ColumnId::tracks:
+        return table_interaction_policy::Column::tracks;
+    default:
+        return table_interaction_policy::Column::count;
+    }
+}
+
+inline ColumnId layout_column(
+    table_interaction_policy::Column column) noexcept {
+    switch (column) {
+    case table_interaction_policy::Column::cover:
+        return ColumnId::thumbnail;
+    case table_interaction_policy::Column::artist:
+        return ColumnId::artist;
+    case table_interaction_policy::Column::album:
+        return ColumnId::album;
+    case table_interaction_policy::Column::year:
+        return ColumnId::year;
+    case table_interaction_policy::Column::tracks:
+        return ColumnId::tracks;
+    default:
+        return ColumnId::none;
+    }
+}
+
+inline table_interaction_policy::Visibility table_column_visibility(
+    const Layout& layout) noexcept {
+    return {{
+        layout.columns.show_thumbnail,
+        layout.columns.show_artist,
+        layout.columns.show_album,
+        layout.columns.show_year,
+        layout.columns.show_tracks}};
+}
+
+inline table_interaction_policy::Widths table_column_widths(
+    const Layout& layout) noexcept {
+    table_interaction_policy::Widths result;
+    constexpr std::array<ColumnId, 5> columns{{
+        ColumnId::thumbnail,
+        ColumnId::artist,
+        ColumnId::album,
+        ColumnId::year,
+        ColumnId::tracks}};
+    std::int64_t total = 0;
+    for (std::size_t index = 0U; index < columns.size(); ++index) {
+        if (!column_visible(layout, columns[index])) {
+            continue;
+        }
+        result.pixels[index] =
+            std::max(0, column_band(layout, columns[index]).width);
+        total += result.pixels[index];
+    }
+    result.total_px = static_cast<int>(std::min<std::int64_t>(
+        total, std::numeric_limits<int>::max()));
+    return result;
+}
+
+inline std::array<table_interaction_policy::Band, 5>
+table_column_bands(const Layout& layout) noexcept {
+    return {{{
+        layout.columns.thumbnail.x, layout.columns.thumbnail.width},
+        {layout.columns.artist.x, layout.columns.artist.width},
+        {layout.columns.album.x, layout.columns.album.width},
+        {layout.columns.year.x, layout.columns.year.width},
+        {layout.columns.tracks.x, layout.columns.tracks.width}}};
+}
+
+inline ColumnSeparatorHit column_separator_hit(
+    const Layout& layout,
+    int x,
+    int y) noexcept {
+    if (!contains(layout.column_header, x, y)) {
+        return {};
+    }
+    const auto hit = table_interaction_policy::find_separator(
+        table_column_bands(layout),
+        table_column_visibility(layout),
+        x,
+        std::max(
+            1,
+            detail::scaled_dip(
+                column_separator_hit_width_dip,
+                layout.dpi_percent) / 2));
+    return {
+        hit.hit,
+        layout_column(hit.left),
+        layout_column(hit.right),
+        hit.boundary_x};
+}
+
+inline table_interaction_policy::ResizeResult preview_column_resize(
+    const Layout& layout,
+    std::uint64_t starting_profile,
+    ColumnId left,
+    ColumnId right,
+    int delta_px) noexcept {
+    return table_interaction_policy::resize_adjacent(
+        starting_profile,
+        table_column_widths(layout),
+        layout.dpi_percent,
+        table_column_visibility(layout),
+        table_column(left),
+        table_column(right),
+        delta_px);
+}
+
 
 inline Rect column_header_cell(
     const Layout& layout,
@@ -666,6 +1000,24 @@ inline std::size_t visible_row_capacity(
     return static_cast<std::size_t>(height / row);
 }
 
+// Navigation remains based on fully visible rows, while paint and hit testing
+// may use one clipped trailing row to consume the otherwise inconsistent
+// black remainder above the search toolbar. The extra work is fixed at one
+// row and is exposed only when at least one complete row already fits.
+inline std::size_t painted_row_capacity(
+    const Layout& layout) noexcept {
+    const auto complete = visible_row_capacity(layout);
+    if (complete == 0U) {
+        return 0U;
+    }
+    const auto height =
+        static_cast<std::uint64_t>(layout.rows_viewport.height);
+    const auto row =
+        static_cast<std::uint64_t>(layout.row_height_px);
+    return complete +
+           static_cast<std::size_t>(height % row != 0U);
+}
+
 inline Rect visible_row_rect(
     const Layout& layout,
     std::size_t visible_offset) noexcept {
@@ -677,7 +1029,7 @@ inline Rect visible_row_rect(
             0,
             0};
     }
-    const auto capacity = visible_row_capacity(layout);
+    const auto capacity = painted_row_capacity(layout);
     if (visible_offset >= capacity) {
         return {
             layout.rows_viewport.x,
@@ -844,8 +1196,15 @@ inline HitResult hit_test(
     if (!contains(layout.client, x, y)) {
         return {};
     }
+    if (contains(splitter_hit_rect(layout), x, y)) {
+        return {HitRegion::splitter, ColumnId::none, no_row};
+    }
     if (contains(layout.artwork, x, y)) {
         return {HitRegion::artwork, ColumnId::none, no_row};
+    }
+    if (contains(toolbar_splitter_hit_rect(layout), x, y)) {
+        return {
+            HitRegion::toolbar_splitter, ColumnId::none, no_row};
     }
     if (contains(layout.search_field, x, y)) {
         return {HitRegion::search_field, ColumnId::none, no_row};
@@ -867,7 +1226,7 @@ inline HitResult hit_test(
         const auto offset = static_cast<std::size_t>(
             (y - layout.rows_viewport.y) /
             layout.row_height_px);
-        if (offset < visible_row_capacity(layout) &&
+        if (offset < painted_row_capacity(layout) &&
             offset <=
             std::numeric_limits<std::size_t>::max() - first_row) {
             const auto row = first_row + offset;

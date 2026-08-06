@@ -12,6 +12,7 @@
 #include "../shared/library_background_policy.h"
 #include "../shared/library_drilldown_policy.h"
 #include "../shared/library_layout_policy.h"
+#include "../shared/library_mosaic_policy.h"
 #include "../shared/library_paint_policy.h"
 #include "../shared/library_projection_model.h"
 #include "../shared/library_model.h"

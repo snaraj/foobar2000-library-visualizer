@@ -5,6 +5,7 @@
 #include "../src/shared/library_menu_policy.h"
 #include "../src/shared/library_drilldown_policy.h"
 #include "../src/shared/library_visual_style.h"
+#include "../src/shared/library_mosaic_policy.h"
 
 #include <algorithm>
 #include <array>
@@ -19,11 +20,17 @@ namespace {
 using namespace samuel::library_visualizer::layout_policy;
 namespace visual_style =
     samuel::library_visualizer::visual_style;
+namespace artwork_frame_style =
+    samuel::library_visualizer::artwork_frame_style;
 using samuel::library_visualizer::RenderMode;
 namespace drilldown =
     samuel::library_visualizer::drilldown_policy;
 namespace menu_policy =
     samuel::library_visualizer::menu_policy;
+namespace mosaic_policy =
+    samuel::library_visualizer::mosaic_policy;
+namespace table_policy =
+    samuel::library_visualizer::table_interaction_policy;
 
 std::uint64_t assertions = 0U;
 std::uint64_t failures = 0U;
@@ -94,6 +101,24 @@ void verify_layout(const Layout& layout) {
         "DPI remains in 50..400");
     expect(layout.row_height_px >= 1, "row height is always usable");
 
+    const auto complete_rows = visible_row_capacity(layout);
+    const auto painted_rows = painted_row_capacity(layout);
+    expect(
+        painted_rows >= complete_rows &&
+            painted_rows <= complete_rows + 1U,
+        "paint capacity adds at most one clipped trailing row");
+    if (painted_rows > 0U) {
+        const auto trailing = visible_row_rect(
+            layout, painted_rows - 1U);
+        expect(
+            layout.rows_viewport.width == 0
+                ? trailing.empty()
+                : !trailing.empty() &&
+                      trailing.bottom() ==
+                          layout.rows_viewport.bottom(),
+            "painted rows consume the viewport through the toolbar seam");
+    }
+
     constexpr std::array<ColumnId, 5> columns{
         ColumnId::thumbnail,
         ColumnId::artist,
@@ -144,11 +169,11 @@ void test_exact_geometry() {
         "normal header uses configured DIP height");
     expect(
         layout.rows_viewport ==
-            Rect{0, 628, 1920, 410},
+            Rect{0, 628, 1920, 416},
         "normal rows consume the flexible middle");
     expect(
         layout.toolbar ==
-            Rect{0, 1038, 1920, 42},
+            Rect{0, 1044, 1920, 36},
         "normal toolbar is bottom anchored");
     expect(
         layout.breakpoint == Breakpoint::expansive,
@@ -205,42 +230,698 @@ void test_artwork_table_gap() {
         "hostile gap input preserves at least one artwork pixel");
 }
 
-void test_artwork_height_cap() {
-    Options options;
-    options.artwork_region_height_cap_px = 430;
-    const auto capped = calculate(820, 1200, 100, options);
-    verify_layout(capped);
+void test_splitter_policy() {
+    const auto layout = calculate(1000, 800, 100);
+    const auto hit = splitter_hit_rect(layout);
+    const auto grip = splitter_grip_rect(layout);
     expect(
-        capped.artwork.height == 430 &&
-            capped.browser.y == 430 &&
-            capped.browser.height == 770,
-        "derived artwork cap gives reclaimed height to the browser");
+        hit == Rect{0, 436, 1000, 8},
+        "splitter hit strip is eight DIPs around the table edge");
+    expect(
+        grip == Rect{486, 438, 28, 4},
+        "splitter grip is centered inside the larger hit strip");
+    expect(
+        hit_test(
+            layout,
+            hit.x,
+            layout.browser.y,
+            0U,
+            100U).region == HitRegion::splitter,
+        "splitter hit testing wins over artwork and table regions");
 
-    options.artwork_table_gap_dip = 20;
-    const auto capped_with_gap =
-        calculate(820, 1200, 150, options);
-    verify_layout(capped_with_gap);
+    const auto scaled = calculate(1000, 800, 150);
+    const auto scaled_hit = splitter_hit_rect(scaled);
+    const auto scaled_grip = splitter_grip_rect(scaled);
     expect(
-        capped_with_gap.artwork.height == 400 &&
-            capped_with_gap.artwork_table_gap.height == 30 &&
-            capped_with_gap.browser.y == 430,
-        "derived cap preserves the separately configured DIP gap");
+        scaled_hit.height == 12 &&
+            scaled_grip.width == 42 &&
+            scaled_grip.height == 6,
+        "splitter hit and grip geometry scale from DIPs");
 
-    options.artwork_region_height_cap_px =
-        std::numeric_limits<int>::min();
-    const auto hostile = calculate(820, 1200, 100, options);
-    verify_layout(hostile);
+    const auto tiny = calculate(1, 1, 400);
     expect(
-        hostile.artwork.height == 1 &&
-            hostile.artwork_table_gap.height == 0 &&
-            hostile.browser.height == 1199,
-        "hostile cap retains one artwork pixel and a valid browser");
+        splitter_hit_rect(tiny) == Rect{0, 0, 1, 1} &&
+            splitter_grip_rect(tiny) == Rect{0, 0, 1, 1},
+        "tiny clients clip splitter geometry without losing containment");
 
-    Options uncapped;
-    const auto baseline = calculate(820, 1200, 100, uncapped);
     expect(
-        baseline.artwork.height == 660,
-        "default INT_MAX cap preserves the public percentage split");
+        shifted_artwork_percent(55, 80, 800) == 65 &&
+            shifted_artwork_percent(55, -80, 800) == 45,
+        "vertical pointer travel maps symmetrically to artwork percent");
+    expect(
+        shifted_artwork_percent(55, 4, 800) == 56 &&
+            shifted_artwork_percent(55, -4, 800) == 54 &&
+            shifted_artwork_percent(55, 3, 800) == 55,
+        "half-percent travel rounds predictably without jitter");
+    expect(
+        shifted_artwork_percent(
+            std::numeric_limits<int>::min(), 0, 800) == 20 &&
+            shifted_artwork_percent(
+                std::numeric_limits<int>::max(), 0, 800) == 85,
+        "hostile starting percentages normalize before dragging");
+    expect(
+        shifted_artwork_percent(
+            55,
+            std::numeric_limits<std::int64_t>::max(),
+            std::numeric_limits<int>::max()) == 85 &&
+            shifted_artwork_percent(
+                55,
+                std::numeric_limits<std::int64_t>::min(),
+                std::numeric_limits<int>::max()) == 20,
+        "hostile pointer deltas saturate without multiplication overflow");
+    expect(
+        shifted_artwork_percent(55, 1000, 0) == 55 &&
+            shifted_artwork_percent(55, -1000, -1) == 55,
+        "zero and hostile client heights preserve the normalized start");
+
+    constexpr auto near_limit =
+        std::numeric_limits<std::int64_t>::max() / 100 - 1;
+    constexpr std::array<std::int64_t, 9> deltas{
+        std::numeric_limits<std::int64_t>::min(),
+        -near_limit,
+        -1000000,
+        -1,
+        0,
+        1,
+        1000000,
+        near_limit,
+        std::numeric_limits<std::int64_t>::max()};
+    constexpr std::array<int, 5> heights{
+        std::numeric_limits<int>::min(), 0, 1, 800,
+        std::numeric_limits<int>::max()};
+    for (const auto delta : deltas) {
+        for (const auto height : heights) {
+            const auto value =
+                shifted_artwork_percent(55, delta, height);
+            expect(
+                value >= 20 && value <= 85,
+                "every hostile splitter drag stays normalized");
+        }
+    }
+}
+
+void test_toolbar_splitter_policy() {
+    expect(
+        Options{}.toolbar_height_dip == default_toolbar_height_dip &&
+            minimum_toolbar_height_dip == 32 &&
+            default_toolbar_height_dip == 36 &&
+            maximum_toolbar_height_dip == 96 &&
+            search_toolbar_vertical_gap_dip == 4,
+        "toolbar geometry uses one named 32..96 DIP policy and a slim four-DIP seam");
+
+    const auto layout = calculate(1000, 800, 100);
+    const auto hit = toolbar_splitter_hit_rect(layout);
+    expect(
+        layout.toolbar == Rect{0, 764, 1000, 36} &&
+            hit == Rect{0, 760, 1000, 8},
+        "toolbar splitter retains an invisible eight-DIP full-width hit strip");
+    expect(
+        layout.search_field.y == hit.bottom() &&
+            layout.search_field.bottom() ==
+                layout.toolbar.bottom() - 4,
+        "the slim search field begins exactly below the invisible hit strip");
+    expect(
+        hit_test(
+            layout,
+            layout.client.width / 2,
+            layout.toolbar.y - 1,
+            0U,
+            100U).region == HitRegion::toolbar_splitter &&
+            hit_test(
+                layout,
+                layout.client.width / 2,
+                layout.toolbar.y + 1,
+                0U,
+                100U).region == HitRegion::toolbar_splitter,
+        "toolbar splitter wins hit testing before toolbar, search, and rows");
+
+    const auto scaled = calculate(1000, 800, 150);
+    const auto scaled_hit = toolbar_splitter_hit_rect(scaled);
+    expect(
+        scaled_hit.height == 12 &&
+            scaled.search_field.y == scaled_hit.bottom() &&
+            scaled.search_field.bottom() ==
+                scaled.toolbar.bottom() - 6,
+        "the invisible hit strip and slim seam scale together from DIPs");
+
+    for (int dpi = 50; dpi <= 400; ++dpi) {
+        const auto dpi_layout = calculate(1600, 1200, dpi);
+        const auto dpi_hit = toolbar_splitter_hit_rect(dpi_layout);
+        expect(
+            dpi_layout.search_field.empty() ||
+                dpi_layout.search_field.y >= dpi_hit.bottom(),
+            "search input never overlaps the invisible splitter at arbitrary DPI");
+    }
+
+    Options constrained_minimum_options;
+    constrained_minimum_options.toolbar_height_dip =
+        minimum_toolbar_height_dip;
+    Options constrained_default_options;
+    constrained_default_options.toolbar_height_dip =
+        default_toolbar_height_dip;
+    Options constrained_tall_options;
+    constrained_tall_options.toolbar_height_dip = 64;
+    const auto constrained_minimum = calculate(
+        800, 200, 100, constrained_minimum_options);
+    const auto constrained_default = calculate(
+        800, 200, 100, constrained_default_options);
+    const auto constrained_tall = calculate(
+        800, 200, 100, constrained_tall_options);
+    expect(
+        constrained_minimum.browser.height == 90 &&
+            constrained_minimum.column_header.height == 22 &&
+            constrained_default.column_header.height == 22 &&
+            constrained_tall.column_header.height == 22 &&
+            constrained_minimum.toolbar.height == 32 &&
+            constrained_default.toolbar.height == 36 &&
+            constrained_tall.toolbar.height == 64 &&
+            constrained_minimum.rows_viewport.height == 36 &&
+            constrained_default.rows_viewport.height == 32 &&
+            constrained_tall.rows_viewport.height == 4,
+        "constrained toolbar requests remain monotonic while the header stays fixed");
+
+    const auto constrained_scaled_minimum = calculate(
+        800, 300, 200, constrained_minimum_options);
+    const auto constrained_scaled_default = calculate(
+        800, 300, 200, constrained_default_options);
+    const auto constrained_scaled_tall = calculate(
+        800, 300, 200, constrained_tall_options);
+    expect(
+        constrained_scaled_minimum.column_header.height == 33 &&
+            constrained_scaled_default.column_header.height == 33 &&
+            constrained_scaled_tall.column_header.height == 33 &&
+            constrained_scaled_minimum.toolbar.height == 64 &&
+            constrained_scaled_default.toolbar.height == 72 &&
+            constrained_scaled_tall.toolbar.height == 101 &&
+            constrained_scaled_minimum.rows_viewport.height == 38 &&
+            constrained_scaled_default.rows_viewport.height == 30 &&
+            constrained_scaled_tall.rows_viewport.height == 1,
+        "constrained toolbar drag remains effective and bounded at 200 percent DPI");
+
+    const auto no_browser = calculate(1, 1, 400);
+    const auto one_pixel_browser = calculate(1, 2, 400);
+    expect(
+        toolbar_splitter_hit_rect(no_browser) == Rect{0, 1, 0, 0},
+        "a client without a browser exposes no toolbar splitter");
+    expect(
+        toolbar_splitter_hit_rect(one_pixel_browser) ==
+                Rect{0, 1, 1, 1},
+        "tiny browsers clip toolbar splitter geometry without escape");
+
+    expect(
+        shifted_toolbar_height_dip(48, 12, 100) == 36 &&
+            shifted_toolbar_height_dip(48, -12, 100) == 60,
+        "downward toolbar drag shrinks and upward drag grows symmetrically");
+    expect(
+        shifted_toolbar_height_dip(48, 6, 150) == 44 &&
+            shifted_toolbar_height_dip(48, -6, 150) == 52 &&
+            shifted_toolbar_height_dip(48, 1, 200) == 47 &&
+            shifted_toolbar_height_dip(48, -1, 200) == 49,
+        "physical pointer deltas round symmetrically across DPI scales");
+    expect(
+        shifted_toolbar_height_dip(
+            std::numeric_limits<int>::min(), 0, 100) ==
+                minimum_toolbar_height_dip &&
+            shifted_toolbar_height_dip(
+                std::numeric_limits<int>::max(), 0, 100) ==
+                maximum_toolbar_height_dip,
+        "hostile starting toolbar heights normalize before dragging");
+    expect(
+        shifted_toolbar_height_dip(
+            48,
+            std::numeric_limits<std::int64_t>::max(),
+            std::numeric_limits<int>::min()) ==
+                minimum_toolbar_height_dip &&
+            shifted_toolbar_height_dip(
+                48,
+                std::numeric_limits<std::int64_t>::min(),
+                std::numeric_limits<int>::max()) ==
+                maximum_toolbar_height_dip,
+        "hostile toolbar pointer deltas saturate without overflow");
+
+    constexpr std::array<std::int64_t, 9> deltas{
+        std::numeric_limits<std::int64_t>::min(),
+        -1000000,
+        -100,
+        -1,
+        0,
+        1,
+        100,
+        1000000,
+        std::numeric_limits<std::int64_t>::max()};
+    constexpr std::array<int, 6> dpis{
+        std::numeric_limits<int>::min(), 0, 50, 100, 400,
+        std::numeric_limits<int>::max()};
+    for (const auto delta : deltas) {
+        for (const auto dpi : dpis) {
+            const auto value = shifted_toolbar_height_dip(
+                default_toolbar_height_dip, delta, dpi);
+            expect(
+                value >= minimum_toolbar_height_dip &&
+                    value <= maximum_toolbar_height_dip,
+                "every hostile toolbar drag stays normalized");
+        }
+    }
+}
+
+void test_table_column_resize_policy() {
+    const auto legacy = calculate(1920, 1080, 100);
+    expect(
+        Options{}.column_width_profile ==
+                table_policy::automatic_width_profile &&
+            legacy.columns.thumbnail.x == 12 &&
+            legacy.columns.thumbnail.width == 56 &&
+            legacy.columns.artist.x == 76 &&
+            legacy.columns.artist.width == 632 &&
+            legacy.columns.album.x == 716 &&
+            legacy.columns.album.width == 1032 &&
+            legacy.columns.year.x == 1756 &&
+            legacy.columns.year.width == 76 &&
+            legacy.columns.tracks.x == 1840 &&
+            legacy.columns.tracks.width == 68,
+        "automatic profile zero preserves bit-for-bit legacy columns");
+
+    constexpr std::array<ColumnId, 5> columns{{
+        ColumnId::thumbnail,
+        ColumnId::artist,
+        ColumnId::album,
+        ColumnId::year,
+        ColumnId::tracks}};
+    ColumnId previous = ColumnId::none;
+    std::size_t separator_count = 0U;
+    for (const auto column : columns) {
+        if (!column_visible(legacy, column)) {
+            continue;
+        }
+        if (previous != ColumnId::none) {
+            const auto left = column_band(legacy, previous);
+            const auto right = column_band(legacy, column);
+            const auto boundary = static_cast<int>(
+                left.right() + (right.x - left.right()) / 2);
+            const auto hit = column_separator_hit(
+                legacy,
+                boundary,
+                legacy.column_header.y +
+                    legacy.column_header.height / 2);
+            expect(
+                hit.hit && hit.left == previous &&
+                    hit.right == column &&
+                    hit.boundary_x == boundary,
+                "every visible adjacent column exposes one header separator");
+            ++separator_count;
+        }
+        previous = column;
+    }
+    expect(separator_count == 4U,
+        "the expansive five-column header exposes four separators");
+    expect(
+        !column_separator_hit(
+             legacy,
+             legacy.columns.album.x,
+             legacy.rows_viewport.y)
+             .hit,
+        "separator hit testing is confined to the column header");
+
+    const auto starting_widths = table_column_widths(legacy);
+    const auto visibility = table_column_visibility(legacy);
+    const auto resized = preview_column_resize(
+        legacy,
+        table_policy::automatic_width_profile,
+        ColumnId::artist,
+        ColumnId::album,
+        120);
+    const auto resized_left = preview_column_resize(
+        legacy,
+        table_policy::automatic_width_profile,
+        ColumnId::artist,
+        ColumnId::album,
+        -120);
+    expect(
+        resized.valid && resized.changed &&
+            resized_left.valid && resized_left.changed &&
+            resized.profile != table_policy::automatic_width_profile,
+        "either first drag direction promotes automatic geometry to a compact profile");
+    expect(
+        resized.widths.total_px == starting_widths.total_px &&
+            resized.widths.pixels[1U] > starting_widths.pixels[1U] &&
+            resized.widths.pixels[2U] < starting_widths.pixels[2U],
+        "rightward drag transfers bounded width without changing table extent");
+    expect(
+        resized_left.widths.total_px == starting_widths.total_px &&
+            resized_left.widths.pixels[1U] < starting_widths.pixels[1U] &&
+            resized_left.widths.pixels[2U] > starting_widths.pixels[2U],
+        "leftward drag from automatic geometry remains responsive and bounded");
+
+    Options custom_options;
+    custom_options.column_width_profile = resized.profile;
+    const auto custom = calculate(1920, 1080, 100, custom_options);
+    verify_layout(custom);
+    expect(
+        custom.columns.thumbnail.width == resized.widths.pixels[0U] &&
+            custom.columns.artist.width == resized.widths.pixels[1U] &&
+            custom.columns.album.width == resized.widths.pixels[2U] &&
+            custom.columns.year.width == resized.widths.pixels[3U] &&
+            custom.columns.tracks.width == resized.widths.pixels[4U],
+        "committed profile reproduces the O(5) drag preview exactly");
+
+    for (const int width : {320, 600, 900, 1920}) {
+        const auto responsive = calculate(
+            width, 720, 100, custom_options);
+        verify_layout(responsive);
+        const auto responsive_visibility =
+            table_column_visibility(responsive);
+        const auto responsive_widths = table_column_widths(responsive);
+        std::int64_t sum = 0;
+        for (std::size_t index = 0U;
+             index < table_policy::column_count;
+             ++index) {
+            if (responsive_visibility.values[index]) {
+                sum += responsive_widths.pixels[index];
+            } else {
+                expect(
+                    responsive_widths.pixels[index] == 0,
+                    "hidden responsive columns consume no width");
+            }
+        }
+        expect(
+            sum == responsive_widths.total_px,
+            "dynamic visible-column normalization retains the exact width budget");
+    }
+    const auto custom_again =
+        calculate(1920, 1080, 100, custom_options);
+    expect(
+        custom_again.columns.artist.width == custom.columns.artist.width &&
+            custom_again.columns.album.width == custom.columns.album.width,
+        "temporarily hidden columns retain their persisted preferences");
+
+    Options optional_hidden = custom_options;
+    optional_hidden.show_thumbnail = false;
+    optional_hidden.show_year = false;
+    optional_hidden.show_tracks = false;
+    const auto hidden = calculate(1920, 1080, 100, optional_hidden);
+    verify_layout(hidden);
+    expect(
+        !hidden.columns.show_thumbnail &&
+            !hidden.columns.show_year &&
+            !hidden.columns.show_tracks &&
+            hidden.columns.thumbnail.width == 0 &&
+            hidden.columns.year.width == 0 &&
+            hidden.columns.tracks.width == 0,
+        "user-hidden optional columns consume neither bands nor width");
+    const auto hidden_boundary = static_cast<int>(
+        hidden.columns.artist.right() +
+        (hidden.columns.album.x - hidden.columns.artist.right()) / 2);
+    const auto hidden_separator = column_separator_hit(
+        hidden,
+        hidden_boundary,
+        hidden.column_header.y + hidden.column_header.height / 2);
+    expect(
+        hidden_separator.hit &&
+            hidden_separator.left == ColumnId::artist &&
+            hidden_separator.right == ColumnId::album,
+        "removing optional columns leaves only real visible neighbors draggable");
+    const auto hidden_resized = preview_column_resize(
+        hidden,
+        custom_options.column_width_profile,
+        ColumnId::artist,
+        ColumnId::album,
+        -80);
+    const auto hidden_base_weights = table_policy::width_weights(
+        custom_options.column_width_profile);
+    const auto hidden_resized_weights = table_policy::width_weights(
+        hidden_resized.profile);
+    expect(
+        hidden_resized.valid && hidden_resized.changed &&
+            hidden_resized_weights[0U] == hidden_base_weights[0U] &&
+            hidden_resized_weights[3U] == hidden_base_weights[3U] &&
+            hidden_resized_weights[4U] == hidden_base_weights[4U],
+        "dragging visible neighbors preserves every hidden column preference");
+    Options restored_options = custom_options;
+    restored_options.column_width_profile = hidden_resized.profile;
+    const auto restored = calculate(1920, 1080, 100, restored_options);
+    expect(
+        restored.columns.show_thumbnail && restored.columns.show_year &&
+            restored.columns.show_tracks &&
+            restored.columns.thumbnail.width > 0 &&
+            restored.columns.year.width > 0 &&
+            restored.columns.tracks.width > 0,
+        "re-enabled optional columns recover their persisted nonzero bands");
+
+    const auto no_delta = preview_column_resize(
+        legacy,
+        table_policy::automatic_width_profile,
+        ColumnId::artist,
+        ColumnId::album,
+        0);
+    expect(
+        no_delta.valid && !no_delta.changed &&
+            no_delta.profile == table_policy::automatic_width_profile &&
+            no_delta.widths.pixels == starting_widths.pixels,
+        "zero drag is a true no-op and does not leave automatic geometry");
+    const auto nonadjacent = preview_column_resize(
+        legacy, resized.profile, ColumnId::thumbnail,
+        ColumnId::album, 100);
+    expect(
+        !nonadjacent.valid && !nonadjacent.changed,
+        "a drag cannot skip another visible column");
+
+    for (const auto hostile_profile : {
+             table_policy::automatic_width_profile,
+             std::numeric_limits<std::uint64_t>::max(),
+             table_policy::width_profile_mask |
+                 (std::uint64_t{0x3FFFU} << 50U)}) {
+        for (const int available : {
+                 0, 1, 17, 320, 3840,
+                 std::numeric_limits<int>::max()}) {
+            const auto bounded = table_policy::resolve_widths(
+                available,
+                std::numeric_limits<int>::max(),
+                visibility,
+                hostile_profile);
+            std::int64_t sum = 0;
+            for (const auto value : bounded.pixels) {
+                expect(value >= 0,
+                    "hostile profile resolution never emits a negative width");
+                sum += value;
+            }
+            expect(
+                sum == std::max(0, available) &&
+                    bounded.total_px == std::max(0, available),
+                "hostile profile resolution conserves its bounded pixel budget");
+        }
+    }
+    const auto saturated_left = preview_column_resize(
+        legacy, table_policy::automatic_width_profile,
+        ColumnId::artist,
+        ColumnId::album, std::numeric_limits<int>::min());
+    const auto saturated_right = preview_column_resize(
+        legacy, table_policy::automatic_width_profile,
+        ColumnId::artist,
+        ColumnId::album, std::numeric_limits<int>::max());
+    expect(
+        saturated_left.valid && saturated_left.changed &&
+            saturated_right.valid && saturated_right.changed &&
+            saturated_left.widths.total_px ==
+                starting_widths.total_px &&
+            saturated_right.widths.total_px ==
+                starting_widths.total_px,
+        "hostile drag deltas saturate while preserving the table extent");
+    expect(
+        saturated_left.widths.pixels[1U] >=
+                table_policy::minimum_column_width_dip[1U] &&
+            saturated_left.widths.pixels[1U] <=
+                table_policy::minimum_column_width_dip[1U] + 1 &&
+            saturated_right.widths.pixels[2U] >=
+                table_policy::minimum_column_width_dip[2U] &&
+            saturated_right.widths.pixels[2U] <=
+                table_policy::minimum_column_width_dip[2U] + 1 &&
+            saturated_left.widths.pixels[1U] <
+                starting_widths.pixels[1U] &&
+            saturated_right.widths.pixels[2U] <
+                starting_widths.pixels[2U],
+        "hostile drag saturation respects both adjacent DIP minima");
+}
+
+void test_generalized_title_marquee_policy() {
+    expect(
+        table_policy::default_marquee_hover_delay_ms == 800 &&
+            table_policy::normalize_marquee_hover_delay_ms(
+                std::numeric_limits<std::int64_t>::min()) == 250 &&
+            table_policy::normalize_marquee_hover_delay_ms(
+                std::numeric_limits<std::int64_t>::max()) == 3000,
+        "marquee dwell defaults to 800 ms and clamps hostile values");
+    expect(
+        std::find(
+            table_policy::marquee_hover_delay_ms.begin(),
+            table_policy::marquee_hover_delay_ms.end(),
+            800) != table_policy::marquee_hover_delay_ms.end() &&
+            std::find(
+                table_policy::marquee_hover_delay_ms.begin(),
+                table_policy::marquee_hover_delay_ms.end(),
+                1100) != table_policy::marquee_hover_delay_ms.end(),
+        "direct marquee presets include both 800 and 1100 ms");
+
+    using table_policy::MarqueeItem;
+    using table_policy::MarqueeSource;
+    using table_policy::MarqueeTarget;
+
+    constexpr MarqueeTarget highlighted_album{
+        MarqueeSource::highlighted,
+        MarqueeItem::album,
+        10U,
+        table_policy::no_row,
+        4U,
+        220,
+        120};
+    constexpr MarqueeTarget focused_track{
+        MarqueeSource::highlighted,
+        MarqueeItem::track,
+        10U,
+        2U,
+        5U,
+        260,
+        120};
+    constexpr MarqueeTarget fitting_hover{
+        MarqueeSource::hovered,
+        MarqueeItem::album,
+        11U,
+        table_policy::no_row,
+        6U,
+        100,
+        120};
+    constexpr MarqueeTarget overflowing_hover{
+        MarqueeSource::hovered,
+        MarqueeItem::track,
+        12U,
+        3U,
+        7U,
+        240,
+        120};
+
+    expect(
+        highlighted_album.valid() && focused_track.valid() &&
+            fitting_hover.valid() && overflowing_hover.valid() &&
+            !MarqueeTarget{}.valid(),
+        "album, expanded-track, and pointer title targets have explicit valid identities");
+    expect(
+        table_policy::choose_marquee_target(
+            MarqueeTarget{}, highlighted_album) == highlighted_album,
+        "the highlighted album owns marquee when no pointer title is present");
+    expect(
+        table_policy::choose_marquee_target(
+            MarqueeTarget{}, focused_track) == focused_track,
+        "the focused expanded track owns marquee when no pointer title is present");
+    expect(
+        table_policy::choose_marquee_target(
+            fitting_hover, focused_track) == fitting_hover,
+        "a fitting hovered title suppresses highlighted scrolling by ownership precedence");
+    expect(
+        table_policy::choose_marquee_target(
+            overflowing_hover, highlighted_album) == overflowing_hover,
+        "an overflowing hovered title takes precedence over the highlighted album");
+
+    table_policy::MarqueeState marquee;
+    expect(
+        marquee.resolve(highlighted_album, 1000U) &&
+            marquee.active() &&
+            marquee.target() == highlighted_album &&
+            marquee.source() == MarqueeSource::highlighted &&
+            marquee.item() == MarqueeItem::album &&
+            marquee.stable_album_token() == 10U &&
+            marquee.row() == 4U,
+        "one generalized state accepts the highlighted overflowing album");
+    expect(
+        !marquee.resolve(highlighted_album, 1700U),
+        "unchanged highlighted identity cannot restart its dwell");
+    const auto before = marquee.sample(1799U, 800, 100);
+    expect(
+        before.eligible && before.waiting_for_dwell &&
+            !before.animating && before.offset_px == 0.0F &&
+            before.next_wake_ms == 1U,
+        "overflow uses one bounded wake and remains still before 800 ms");
+    const auto threshold = marquee.sample(1800U, 800, 100);
+    expect(
+        threshold.eligible && !threshold.waiting_for_dwell &&
+            threshold.animating && threshold.offset_px == 0.0F &&
+            threshold.next_wake_ms <=
+                table_policy::marquee_frame_interval_ms,
+        "motion begins exactly at the configured dwell threshold");
+    const auto moving = marquee.sample(2300U, 800, 100);
+    expect(
+        moving.animating && moving.offset_px > 0.0F &&
+            moving.offset_px < 100.0F &&
+            moving.next_wake_ms <=
+                table_policy::marquee_frame_interval_ms,
+        "active marquee advances one smooth bounded offset");
+
+    constexpr std::uint64_t travel_ms = 3334U;
+    const auto held = marquee.sample(
+        1000U + 800U + travel_ms + 100U, 800, 100);
+    expect(
+        held.animating && held.offset_px == 100.0F &&
+            held.next_wake_ms >
+                table_policy::marquee_frame_interval_ms,
+        "the completed pass pauses at the readable text end without frame wakes");
+
+    expect(
+        marquee.resolve(focused_track, 6000U) &&
+            marquee.source() == MarqueeSource::highlighted &&
+            marquee.item() == MarqueeItem::track &&
+            marquee.track_index() == 2U &&
+            marquee.row() == 5U,
+        "the focused expanded track replaces the album in the same state");
+    const auto replacement = marquee.sample(6799U, 800, 200);
+    expect(
+        replacement.waiting_for_dwell && !replacement.animating &&
+            replacement.offset_px == 0.0F,
+        "a focused track cannot inherit its highlighted album phase");
+    expect(
+        marquee.resolve(
+            table_policy::choose_marquee_target(
+                fitting_hover, focused_track),
+            7000U) &&
+            marquee.target() == fitting_hover,
+        "pointer ownership replaces highlighted track ownership in-place");
+    const auto fitting = marquee.sample(9000U, 800, 100);
+    expect(
+        !fitting.eligible && !fitting.waiting_for_dwell &&
+            !fitting.animating && fitting.offset_px == 0.0F &&
+            fitting.next_wake_ms == 0U,
+        "a fitting hovered title owns the state but creates no movement or timer");
+    expect(
+        marquee.resolve(
+            table_policy::choose_marquee_target(
+                overflowing_hover, focused_track),
+            10000U) &&
+            marquee.target() == overflowing_hover,
+        "an overflowing hovered track replaces the fitting pointer owner");
+    expect(
+        marquee.sample(10800U, 800, 100).animating,
+        "the hovered track begins scrolling at the configured threshold");
+
+    expect(
+        marquee.resolve(
+            table_policy::choose_marquee_target(
+                MarqueeTarget{}, focused_track),
+            11000U) &&
+            marquee.target() == focused_track,
+        "pointer leave restores the focused highlighted track as the sole owner");
+    const auto restored = marquee.sample(11799U, 800, 100);
+    expect(
+        restored.waiting_for_dwell && !restored.animating &&
+            restored.next_wake_ms == 1U,
+        "restored highlight starts a fresh dwell instead of inheriting hover motion");
+
+    const auto rollback = marquee.sample(10500U, 800, 100);
+    expect(
+        rollback.waiting_for_dwell &&
+            rollback.next_wake_ms == 800U,
+        "clock rollback safely restarts one bounded dwell");
+    expect(
+        marquee.resolve(MarqueeTarget{}, 12000U) &&
+            !marquee.sample(10000U, 800, 100).eligible &&
+            !marquee.resolve(MarqueeTarget{}, 13000U),
+        "an absent pointer and offscreen highlight clear the only state idempotently");
 }
 
 void test_breakpoints_and_tiny_clients() {
@@ -371,31 +1052,53 @@ void test_hostile_options() {
     expect(
         high.breakpoint == Breakpoint::expansive,
         "16K at 400 percent remains an expansive layout");
+
+    Options toolbar_options;
+    toolbar_options.toolbar_height_dip =
+        std::numeric_limits<int>::min();
+    const auto minimum_toolbar =
+        calculate(1000, 1000, 100, toolbar_options);
+    toolbar_options.toolbar_height_dip =
+        std::numeric_limits<int>::max();
+    const auto maximum_toolbar =
+        calculate(1000, 1000, 100, toolbar_options);
+    expect(
+        minimum_toolbar.toolbar.height ==
+                minimum_toolbar_height_dip &&
+            maximum_toolbar.toolbar.height ==
+                maximum_toolbar_height_dip,
+        "hostile toolbar options clamp to the named policy bounds");
 }
 
 void test_rows_scrolling_and_reveal() {
     const auto layout = calculate(900, 700, 100);
     const auto visible = visible_row_capacity(layout);
+    const auto painted = painted_row_capacity(layout);
     expect(visible > 0U, "ordinary layout has visible rows");
-    for (std::size_t offset = 0U; offset < visible; ++offset) {
+    for (std::size_t offset = 0U; offset < painted; ++offset) {
         const auto row = visible_row_rect(layout, offset);
         expect_inside(
             layout.rows_viewport,
             row,
-            "every reported visible row is clipped to viewport");
-        expect(!row.empty(), "every reported visible row has pixels");
+            "every reported painted row is clipped to viewport");
+        expect(!row.empty(), "every reported painted row has pixels");
     }
     expect(
-        visible_row_rect(layout, visible).empty(),
-        "clipped trailing row is excluded from capacity");
+        visible_row_rect(layout, painted).empty(),
+        "rows beyond the complete and optional clipped tail are excluded");
     Layout fractional = layout;
     fractional.rows_viewport.height =
         fractional.row_height_px * 2 +
         std::max(1, fractional.row_height_px / 2);
     expect(
         visible_row_capacity(fractional) == 2U &&
-            visible_row_rect(fractional, 2U).empty(),
-        "only complete rows are visible or hit-testable above the toolbar");
+            painted_row_capacity(fractional) == 3U &&
+            visible_row_rect(fractional, 2U).height ==
+                fractional.rows_viewport.height -
+                    fractional.row_height_px * 2 &&
+            visible_row_rect(fractional, 2U).bottom() ==
+                fractional.rows_viewport.bottom(),
+        "paint exposes exactly one clipped row to consume the fractional tail");
     const auto fractional_tail = hit_test(
         fractional,
         fractional.rows_viewport.x,
@@ -404,9 +1107,18 @@ void test_rows_scrolling_and_reveal() {
         0U,
         100U);
     expect(
-        fractional_tail.region == HitRegion::browser_background &&
-            fractional_tail.row == no_row,
-        "the unused fractional tail cannot activate a clipped third row");
+        fractional_tail.region == HitRegion::row &&
+            fractional_tail.row == 2U,
+        "the visible clipped row participates in deterministic hit testing");
+
+    Layout too_short = layout;
+    too_short.rows_viewport.height =
+        std::max(0, too_short.row_height_px - 1);
+    expect(
+        visible_row_capacity(too_short) == 0U &&
+            painted_row_capacity(too_short) == 0U &&
+            visible_row_rect(too_short, 0U).empty(),
+        "a viewport without one complete row admits no speculative partial row");
     expect(
         visible_row_rect(
             layout,
@@ -496,10 +1208,20 @@ void test_hit_testing() {
 
     const auto album_header = column_header_cell(
         layout, ColumnId::album);
+    const auto splitter = splitter_hit_rect(layout);
+    const auto splitter_hit = hit_test(
+        layout,
+        layout.client.width / 2,
+        layout.browser.y,
+        0U,
+        100U);
+    expect(
+        splitter_hit.region == HitRegion::splitter,
+        "table-edge pixels select the splitter before the header");
     const auto header = hit_test(
         layout,
         album_header.x,
-        album_header.y,
+        album_header.y + splitter.height,
         0U,
         100U);
     expect(
@@ -558,6 +1280,22 @@ void test_exhaustive_small_clients() {
                     const auto layout =
                         calculate(width, height, dpi, options);
                     verify_layout(layout);
+                    const auto splitter = splitter_hit_rect(layout);
+                    const auto grip = splitter_grip_rect(layout);
+                    const auto toolbar_splitter =
+                        toolbar_splitter_hit_rect(layout);
+                    expect_inside(
+                        layout.client,
+                        splitter,
+                        "splitter hit strip remains inside tiny clients");
+                    expect_inside(
+                        layout.client,
+                        grip,
+                        "splitter grip remains inside tiny clients");
+                    expect_inside(
+                        layout.browser,
+                        toolbar_splitter,
+                        "toolbar splitter hit strip remains inside tiny browsers");
                     if (width > 0 && height > 0) {
                         const auto x = width / 2;
                         const auto y = height / 2;
@@ -601,28 +1339,6 @@ void test_visual_style_policy() {
             visual_style::focused_track_rail_alpha >= 220U,
         "row and header text retain the brighter readability floor");
 
-    expect(
-        visual_style::compact_artwork_region_height_px(
-            RenderMode::single_cover, 820, 900, 100) == 818,
-        "portrait Spotlight reclaims eighty-five percent of its "
-        "width-limited trailing space");
-    expect(
-        visual_style::compact_artwork_region_height_px(
-            RenderMode::single_cover, 820, 800, 100) == 800,
-        "height-limited Spotlight never shrinks its cover");
-    expect(
-        visual_style::compact_artwork_region_height_px(
-            RenderMode::cover_flow, 820, 900, 100) == 900,
-        "alternate artwork modes preserve their authored stage geometry");
-    expect(
-        visual_style::compact_artwork_region_height_px(
-            RenderMode::single_cover,
-            std::numeric_limits<int>::min(),
-            std::numeric_limits<int>::max(),
-            std::numeric_limits<int>::max()) ==
-            std::numeric_limits<int>::max(),
-        "hostile compact-stage inputs remain finite and bounded");
-
     struct Surface {
         int width;
         int height;
@@ -640,11 +1356,8 @@ void test_visual_style_policy() {
     }};
     constexpr std::array<int, 8> dpis{
         50, 75, 100, 125, 150, 200, 300, 400};
-    constexpr std::array<RenderMode, 5> modes{
+    constexpr std::array<RenderMode, 2> modes{
         RenderMode::single_cover,
-        RenderMode::binder_flip,
-        RenderMode::cover_flow,
-        RenderMode::shelf,
         RenderMode::mosaic_wall};
 
     for (const auto surface : surfaces) {
@@ -738,6 +1451,154 @@ void test_numeric_menu_policy() {
                 menu_policy::percentage),
         "background percentage choices are direct, ordered, and bounded");
     expect(
+        menu_policy::single_cover_size_percent.size() == 7U &&
+            menu_policy::single_cover_size_percent.front() == 40 &&
+            menu_policy::single_cover_size_percent.back() == 100 &&
+            menu_policy::strictly_increasing(
+                menu_policy::single_cover_size_percent),
+        "Single Cover exposes exactly six smaller sizes plus maximum");
+    expect(
+        menu_policy::marquee_hover_delay_ms.front() == 400 &&
+            menu_policy::marquee_hover_delay_ms.back() == 2000 &&
+            menu_policy::strictly_increasing(
+                menu_policy::marquee_hover_delay_ms) &&
+            std::find(menu_policy::marquee_hover_delay_ms.begin(),
+                menu_policy::marquee_hover_delay_ms.end(), 800) !=
+                menu_policy::marquee_hover_delay_ms.end() &&
+            std::find(menu_policy::marquee_hover_delay_ms.begin(),
+                menu_policy::marquee_hover_delay_ms.end(), 1100) !=
+                menu_policy::marquee_hover_delay_ms.end(),
+        "marquee dwell choices are direct and include 800/1100 ms");
+    expect(
+        menu_policy::border_weight.size() == 7U &&
+            menu_policy::border_weight.front() ==
+                artwork_frame_style::BorderWeight::off &&
+            menu_policy::border_weight.back() ==
+                artwork_frame_style::BorderWeight::maximum &&
+            menu_policy::shadow_depth.size() == 6U &&
+            menu_policy::shadow_depth.front() ==
+                artwork_frame_style::ShadowDepth::off &&
+            menu_policy::shadow_depth.back() ==
+                artwork_frame_style::ShadowDepth::maximum &&
+            menu_policy::border_tone.size() == 4U &&
+            menu_policy::border_tone.front() ==
+                artwork_frame_style::BorderTone::album_accent &&
+            menu_policy::border_tone.back() ==
+                artwork_frame_style::BorderTone::dark_neutral,
+        "typed frame menus expose every bounded policy choice");
+    expect(
+        menu_policy::id(
+            menu_policy::Command::single_cover_size_value_base) == 1700U &&
+            menu_policy::id(
+                menu_policy::Command::border_weight_value_base) == 1800U &&
+            menu_policy::id(
+                menu_policy::Command::shadow_depth_value_base) == 1900U &&
+            menu_policy::id(
+                menu_policy::Command::border_tone_value_base) == 2000U &&
+            menu_policy::id(
+                menu_policy::Command::marquee_hover_delay_value_base) == 2100U,
+        "v9 direct menu ranges retain fixed disjoint command bases");
+
+    for (std::size_t index = 0U;
+         index < menu_policy::single_cover_size_percent.size();
+         ++index) {
+        const auto command =
+            menu_policy::single_cover_size_command(index);
+        expect(
+            menu_policy::is_single_cover_size_command(command) &&
+                menu_policy::command_index(
+                    command,
+                    menu_policy::Command::single_cover_size_value_base) ==
+                    index &&
+                menu_policy::group_of(command) ==
+                    menu_policy::Group::appearance_layout &&
+                menu_policy::kind_of(command) ==
+                    menu_policy::ItemKind::radio,
+            "every Single Cover size command is typed and reversible");
+    }
+    for (std::size_t index = 0U;
+         index < menu_policy::border_weight.size();
+         ++index) {
+        const auto command = menu_policy::border_weight_command(index);
+        expect(
+            menu_policy::is_border_weight_command(command) &&
+                menu_policy::command_index(
+                    command,
+                    menu_policy::Command::border_weight_value_base) ==
+                    index &&
+                menu_policy::group_of(command) ==
+                    menu_policy::Group::appearance_frame &&
+                menu_policy::kind_of(command) ==
+                    menu_policy::ItemKind::radio,
+            "every border-weight command is typed and reversible");
+    }
+    for (std::size_t index = 0U;
+         index < menu_policy::shadow_depth.size();
+         ++index) {
+        const auto command = menu_policy::shadow_depth_command(index);
+        expect(
+            menu_policy::is_shadow_depth_command(command) &&
+                menu_policy::command_index(
+                    command,
+                    menu_policy::Command::shadow_depth_value_base) ==
+                    index &&
+                menu_policy::group_of(command) ==
+                    menu_policy::Group::appearance_frame &&
+                menu_policy::kind_of(command) ==
+                    menu_policy::ItemKind::radio,
+            "every shadow-depth command is typed and reversible");
+    }
+    for (std::size_t index = 0U;
+         index < menu_policy::border_tone.size();
+         ++index) {
+        const auto command = menu_policy::border_tone_command(index);
+        expect(
+            menu_policy::is_border_tone_command(command) &&
+                menu_policy::command_index(
+                    command,
+                    menu_policy::Command::border_tone_value_base) ==
+                    index &&
+                menu_policy::group_of(command) ==
+                    menu_policy::Group::appearance_frame &&
+                menu_policy::kind_of(command) ==
+                    menu_policy::ItemKind::radio,
+            "every border-tone command is typed and reversible");
+    }
+    for (std::size_t index = 0U;
+         index < menu_policy::marquee_hover_delay_ms.size();
+         ++index) {
+        const auto command =
+            menu_policy::marquee_hover_delay_command(index);
+        expect(
+            menu_policy::is_marquee_hover_delay_command(command) &&
+                menu_policy::command_index(
+                    command,
+                    menu_policy::Command::marquee_hover_delay_value_base) ==
+                    index &&
+                menu_policy::group_of(command) ==
+                    menu_policy::Group::appearance_motion &&
+                menu_policy::kind_of(command) ==
+                    menu_policy::ItemKind::radio,
+            "every marquee dwell command is typed and reversible");
+    }
+    expect(
+        !menu_policy::is_single_cover_size_command(
+            menu_policy::single_cover_size_command(
+                menu_policy::single_cover_size_percent.size())) &&
+            !menu_policy::is_border_weight_command(
+                menu_policy::border_weight_command(
+                    menu_policy::border_weight.size())) &&
+            !menu_policy::is_shadow_depth_command(
+                menu_policy::shadow_depth_command(
+                    menu_policy::shadow_depth.size())) &&
+            !menu_policy::is_border_tone_command(
+                menu_policy::border_tone_command(
+                    menu_policy::border_tone.size())) &&
+            !menu_policy::is_marquee_hover_delay_command(
+                menu_policy::marquee_hover_delay_command(
+                    menu_policy::marquee_hover_delay_ms.size())),
+        "one-past-end typed commands are rejected by every v9 range");
+    expect(
         menu_policy::empty(menu_policy::if_changed(
             false, menu_policy::full_layout_and_artwork)),
         "reselecting a current menu value produces no runtime work");
@@ -755,6 +1616,19 @@ void test_numeric_menu_policy() {
             !menu_policy::stage_motion.advance_artwork_generation &&
             !menu_policy::stage_motion.schedule_artwork,
         "motion changes rearm timing without refreshing artwork");
+    expect(
+        menu_policy::marquee_timing.invalidation ==
+                menu_policy::Invalidation::table &&
+            menu_policy::marquee_timing.reset_marquee &&
+            !menu_policy::marquee_timing.update_animation_timer &&
+            !menu_policy::marquee_timing.reveal_selection &&
+            !menu_policy::marquee_timing.advance_artwork_generation &&
+            !menu_policy::marquee_timing.schedule_artwork,
+        "marquee dwell changes reset one row policy without heavy work");
+    expect(
+        menu_policy::empty(menu_policy::if_changed(
+            false, menu_policy::marquee_timing)),
+        "reselecting the active marquee dwell is an exact no-op");
     expect(
         menu_policy::table_and_artwork.invalidation ==
                 menu_policy::Invalidation::table &&
@@ -831,21 +1705,8 @@ void test_resize_selection_responsiveness() {
         for (const int height : heights) {
             for (const int dpi : dpis) {
                 Options base_options;
-                auto layout =
+                const auto layout =
                     calculate(width, height, dpi, base_options);
-                const int compact_height =
-                    visual_style::compact_artwork_region_height_px(
-                        RenderMode::single_cover,
-                        width,
-                        layout.artwork.height,
-                        dpi);
-                if (compact_height < layout.artwork.height) {
-                    base_options.artwork_region_height_cap_px =
-                        compact_height +
-                        layout.artwork_table_gap.height;
-                    layout =
-                        calculate(width, height, dpi, base_options);
-                }
                 verify_layout(layout);
                 const auto visible = visible_row_capacity(layout);
                 for (const auto selected : selections) {
@@ -1237,8 +2098,6 @@ void test_deterministic_fuzz() {
         const auto dpi = static_cast<int>(random());
         Options options;
         options.artwork_percent = static_cast<int>(random());
-        options.artwork_region_height_cap_px =
-            static_cast<int>(random());
         options.artwork_table_gap_dip = static_cast<int>(random());
         options.toolbar_height_dip = static_cast<int>(random());
         options.column_header_height_dip =
@@ -1285,12 +2144,166 @@ void test_deterministic_fuzz() {
     }
 }
 
+void test_stable_mosaic_policy() {
+    constexpr std::size_t album_count = 250U;
+    auto plan = mosaic_policy::calculate(
+        0.0F,
+        0.0F,
+        1280.0F,
+        720.0F,
+        100,
+        album_count,
+        37U,
+        samuel::library_visualizer::no_album);
+    expect(
+        plan.valid() &&
+            plan.capacity <=
+                mosaic_policy::maximum_visible_covers &&
+            plan.first % plan.columns == 0U &&
+            plan.selected_item() !=
+                samuel::library_visualizer::no_album,
+        "Mosaic plan is bounded, row aligned, and reveals selection");
+    expect(
+        plan.paint_row_at(plan.visible_count() - 1U) ==
+            plan.selected,
+        "Mosaic paints the selected album last");
+    const auto selected_bounds =
+        plan.bounds_for_row(plan.selected);
+    expect(
+        selected_bounds.valid() &&
+            plan.hit_row(
+                selected_bounds.x +
+                    selected_bounds.width * 0.5F,
+                selected_bounds.y +
+                    selected_bounds.height * 0.5F) ==
+                plan.selected,
+        "Mosaic selected bounds win hit testing");
+
+    const auto retained = mosaic_policy::calculate(
+        0.0F,
+        0.0F,
+        1280.0F,
+        720.0F,
+        100,
+        album_count,
+        plan.end - 1U,
+        plan.first);
+    expect(
+        retained.first == plan.first,
+        "Mosaic window stays fixed while selection remains visible");
+
+    if (plan.end < album_count) {
+        const auto shifted = mosaic_policy::calculate(
+            0.0F,
+            0.0F,
+            1280.0F,
+            720.0F,
+            100,
+            album_count,
+            plan.end,
+            plan.first);
+        expect(
+            shifted.first == plan.first + plan.columns &&
+                shifted.first % shifted.columns == 0U &&
+                shifted.selected_item() !=
+                    samuel::library_visualizer::no_album,
+            "Mosaic advances by the minimum whole row");
+        if (shifted.first > 0U) {
+            const auto reversed = mosaic_policy::calculate(
+                0.0F,
+                0.0F,
+                1280.0F,
+                720.0F,
+                100,
+                album_count,
+                shifted.first - 1U,
+                shifted.first);
+            expect(
+                reversed.first + reversed.columns ==
+                    shifted.first,
+                "Mosaic reverses by the minimum whole row");
+        }
+    }
+
+    auto first = samuel::library_visualizer::no_album;
+    for (std::size_t selected = 0U;
+         selected < 100000U;
+         ++selected) {
+        const auto row = selected % album_count;
+        const auto burst = mosaic_policy::calculate(
+            0.0F,
+            0.0F,
+            3840.0F,
+            1080.0F,
+            100,
+            album_count,
+            row,
+            first);
+        first = burst.first;
+        expect(
+            burst.capacity <=
+                    mosaic_policy::maximum_visible_covers &&
+                burst.first % burst.columns == 0U &&
+                burst.selected_item() !=
+                    samuel::library_visualizer::no_album &&
+                burst.paint_row_at(
+                    burst.visible_count() - 1U) == row,
+            "rapid Mosaic navigation remains bounded and coherent");
+    }
+
+    const auto tail = mosaic_policy::calculate(
+        0.0F,
+        0.0F,
+        900.0F,
+        500.0F,
+        400,
+        album_count,
+        album_count - 1U,
+        samuel::library_visualizer::no_album);
+    expect(
+        tail.end == album_count &&
+            tail.selected_item() !=
+                samuel::library_visualizer::no_album &&
+            tail.first % tail.columns == 0U,
+        "partial Mosaic tail remains row aligned and selectable");
+
+    constexpr std::array<float, 6> hostile{
+        -1.0F,
+        0.0F,
+        1.0F,
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN()};
+    for (const auto width : hostile) {
+        for (const auto height : hostile) {
+            const auto bounded = mosaic_policy::calculate(
+                width,
+                height,
+                width,
+                height,
+                std::numeric_limits<int>::max(),
+                std::numeric_limits<std::size_t>::max(),
+                0U,
+                samuel::library_visualizer::no_album);
+            expect(
+                bounded.capacity <=
+                        mosaic_policy::maximum_visible_covers &&
+                    bounded.first <= bounded.end,
+                "hostile Mosaic geometry remains bounded");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_exact_geometry();
     test_artwork_table_gap();
-    test_artwork_height_cap();
+    test_splitter_policy();
+    test_toolbar_splitter_policy();
+    test_table_column_resize_policy();
+    test_generalized_title_marquee_policy();
+    test_stable_mosaic_policy();
     test_breakpoints_and_tiny_clients();
     test_hostile_options();
     test_rows_scrolling_and_reveal();

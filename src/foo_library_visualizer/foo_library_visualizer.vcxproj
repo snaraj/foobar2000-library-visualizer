@@ -49,12 +49,12 @@
   <ItemGroup>
     <ClCompile Include="library_visualizer_panel.cpp" />
     <ClCompile Include="album_art_backdrop_runtime.cpp" />
+    <ClCompile Include="album_art_backdrop_image.cpp" />
     <ClCompile Include="artwork_cache_runtime.cpp" />
     <ClCompile Include="background_media.cpp" />
     <ClCompile Include="background_raster_cache.cpp" />
     <ClCompile Include="library_runtime_model.cpp" />
     <ClCompile Include="component.cpp" />
-    <ClCompile Include="pch.cpp" />
     <ClCompile Include="..\shared\animated_gif.cpp" />
     <ClCompile Include="..\shared\library_model.cpp" />
     <ClCompile Include="..\shared\library_projection_model.cpp" />
@@ -63,6 +63,7 @@
     <ClCompile Include="..\shared\gpu_scene_resources.cpp" />
     <ClInclude Include="artwork_cache_runtime.h" />
     <ClInclude Include="album_art_backdrop_runtime.h" />
+    <ClInclude Include="album_art_backdrop_image.h" />
     <ClInclude Include="background_media.h" />
     <ClInclude Include="background_media_types.h" />
     <ClInclude Include="background_raster_cache.h" />
@@ -73,13 +74,16 @@
     <ClInclude Include="..\shared\async_delivery_policy.h" />
     <ClInclude Include="..\shared\artwork_frame_style.h" />
     <ClInclude Include="..\shared\library_artwork_size_policy.h" />
+    <ClInclude Include="..\shared\library_table_interaction_policy.h" />
     <ClInclude Include="..\shared\animated_gif.h" />
     <ClInclude Include="..\shared\component_identity.h" />
     <ClInclude Include="..\shared\library_layout_policy.h" />
+    <ClInclude Include="..\shared\library_mosaic_policy.h" />
     <ClInclude Include="..\shared\library_paint_policy.h" />
     <ClInclude Include="..\shared\library_projection_model.h" />
     <ClInclude Include="..\shared\raster_animation_pacing_policy.h" />
     <ClInclude Include="..\shared\library_interaction_performance_policy.h" />
+    <ClInclude Include="..\shared\library_stage_artwork_policy.h" />
     <ClInclude Include="..\shared\library_menu_policy.h" />
     <ClInclude Include="..\shared\library_numeric_policy.h" />
     <ClInclude Include="..\shared\library_runtime_policy.h" />

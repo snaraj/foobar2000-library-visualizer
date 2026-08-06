@@ -599,6 +599,20 @@ fb2k::imageRef ArtworkCacheRuntime::get(const Key& key) const noexcept {
                : found->second.image;
 }
 
+ArtworkCacheRuntime::ResidentView
+ArtworkCacheRuntime::get_resident(const Key& key) const noexcept {
+    const auto state = state_;
+    if (!state || !state->alive) {
+        return {};
+    }
+    const auto found = state->residents.find(key);
+    return found == state->residents.end()
+               ? ResidentView{}
+               : ResidentView{
+                     found->second.image,
+                     found->second.stable_token};
+}
+
 bool ArtworkCacheRuntime::touch(const Key& key) noexcept {
     const auto state = state_;
     if (!state || !state->alive) {

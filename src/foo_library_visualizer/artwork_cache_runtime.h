@@ -61,6 +61,15 @@ public:
         failed = 5,
     };
 
+    struct ResidentView final {
+        fb2k::imageRef image;
+        std::uint64_t stable_token = 0U;
+
+        bool valid() const noexcept {
+            return image.is_valid() && stable_token != 0U;
+        }
+    };
+
     explicit ArtworkCacheRuntime(
         ReadyCallback on_ready = {},
         DeliveryFailureCallback on_delivery_failure = {});
@@ -78,6 +87,12 @@ public:
     // Memory-only lookup. The returned imageRef keeps the SDK image alive
     // independently of a later LRU eviction.
     fb2k::imageRef get(const Key& key) const noexcept;
+
+    // Cache-only image plus the resident admission identity. The monotonic
+    // token remains stable across imageRef copies and changes on eviction and
+    // re-admission, unlike optional sourceData() wrapper addresses.
+    ResidentView get_resident(const Key& key) const noexcept;
+
 
     // Marks a resident entry as recently used. Returns false for a cache miss.
     bool touch(const Key& key) noexcept;

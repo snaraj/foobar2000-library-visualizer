@@ -8,6 +8,7 @@
 #include "background_media.h"
 #include "background_raster_cache.h"
 #include "animated_gif.h"
+#include "media_file_io.h"
 
 #include <algorithm>
 #include <atomic>
@@ -415,6 +416,135 @@ bool image_sequence_changes_and_loops(Image& image) {
            image.current_frame() == initial;
 }
 
+bool write_test_bytes(
+    const std::wstring& path,
+    const BYTE* bytes,
+    DWORD byte_count) noexcept {
+    HANDLE file = CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        0U,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0U;
+    const bool success = WriteFile(
+                             file,
+                             bytes,
+                             byte_count,
+                             &written,
+                             nullptr) != FALSE &&
+                         written == byte_count;
+    CloseHandle(file);
+    return success;
+}
+
+std::wstring test_path(
+    const std::wstring& root,
+    const wchar_t* leaf) {
+    return root + L"\\" + leaf;
+}
+
+bool run_path_authority_self_test(
+    const std::wstring& root,
+    const std::wstring& still_fixture,
+    const std::wstring& reparse_media) {
+    using samuel::library_visualizer::BackgroundMediaType;
+    using samuel::library_visualizer::open_stable_local_media_file;
+    using samuel::library_visualizer::probe_background_media_file;
+
+    const wchar_t* const forbidden[]{
+        LR"(\\127.0.0.1\codex-no-network\missing.mp4)",
+        LR"(\\?\UNC\127.0.0.1\codex-no-network\missing.mp4)",
+        LR"(\\.\NUL)",
+        LR"(\\?\C:\Windows\notepad.exe)",
+        LR"(\??\C:\Windows\notepad.exe)",
+    };
+    bool namespaces_rejected = true;
+    for (const auto* path : forbidden) {
+        namespaces_rejected = namespaces_rejected &&
+                              !open_stable_local_media_file(path) &&
+                              probe_background_media_file(path) ==
+                                  BackgroundMediaType::unsupported;
+    }
+
+    const bool reparse_rejected =
+        !open_stable_local_media_file(reparse_media) &&
+        probe_background_media_file(reparse_media) ==
+            BackgroundMediaType::unsupported;
+
+    const auto current = test_path(root, L"authority-current.bmp");
+    const auto retired = test_path(root, L"authority-retired.bmp");
+    const auto replacement = test_path(root, L"authority-next.bin");
+    DeleteFileW(current.c_str());
+    DeleteFileW(retired.c_str());
+    DeleteFileW(replacement.c_str());
+    static const BYTE unsupported_bytes[]{
+        0x6eU, 0x6fU, 0x74U, 0x2dU, 0x6dU, 0x65U, 0x64U, 0x69U, 0x61U};
+    if (!CopyFileW(still_fixture.c_str(), current.c_str(), TRUE) ||
+        !write_test_bytes(
+            replacement,
+            unsupported_bytes,
+            static_cast<DWORD>(sizeof(unsupported_bytes)))) {
+        return false;
+    }
+
+    auto authority = open_stable_local_media_file(current);
+    std::vector<BYTE> retained_bytes;
+    const auto stable_type = probe_background_media_file(
+        authority, &retained_bytes);
+    StillImageBackground stable_image;
+    const bool stable_decode =
+        stable_type == BackgroundMediaType::still_image &&
+        stable_image.load_memory(
+            retained_bytes.data(), retained_bytes.size()) &&
+        stable_image.valid();
+
+    const bool rename_blocked =
+        !MoveFileExW(
+            current.c_str(),
+            retired.c_str(),
+            MOVEFILE_REPLACE_EXISTING);
+    HANDLE writer = CreateFileW(
+        current.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    const bool write_blocked = writer == INVALID_HANDLE_VALUE;
+    if (writer != INVALID_HANDLE_VALUE) {
+        CloseHandle(writer);
+    }
+
+    authority.reset();
+    const bool released_rename = rename_blocked &&
+        MoveFileExW(
+            current.c_str(),
+            retired.c_str(),
+            MOVEFILE_REPLACE_EXISTING) != FALSE;
+    const bool replacement_committed = released_rename &&
+        MoveFileExW(
+            replacement.c_str(),
+            current.c_str(),
+            MOVEFILE_REPLACE_EXISTING) != FALSE;
+    const bool replacement_observed = replacement_committed &&
+        probe_background_media_file(current) ==
+            BackgroundMediaType::unsupported;
+
+    DeleteFileW(current.c_str());
+    DeleteFileW(retired.c_str());
+    DeleteFileW(replacement.c_str());
+    return namespaces_rejected && reparse_rejected && authority == nullptr &&
+           stable_decode && rename_blocked && write_blocked &&
+           released_rename && replacement_observed;
+}
+
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const bool images_only =
@@ -423,7 +553,10 @@ int wmain(int argc, wchar_t** argv) {
     const bool still_only =
         argc == 3 &&
         std::wcscmp(argv[1], L"--still-only") == 0;
-    if (argc != 2 && argc != 4 && !still_only) {
+    const bool path_security =
+        argc == 5 &&
+        std::wcscmp(argv[1], L"--path-security") == 0;
+    if (argc != 2 && argc != 4 && !still_only && !path_security) {
         std::fwprintf(
             stderr,
             L"usage: media_fixture_probe <video-file> "
@@ -432,7 +565,9 @@ int wmain(int argc, wchar_t** argv) {
             L"       media_fixture_probe --images-only "
             L"<gif> <animated-or-static-wic>\n"
             L"       media_fixture_probe --still-only "
-            L"<jpeg-or-bmp>\n");
+            L"<jpeg-or-bmp>\n"
+            L"       media_fixture_probe --path-security "
+            L"<temp-root> <still-fixture> <reparse-fixture>\n");
         return 2;
     }
 
@@ -479,6 +614,17 @@ int wmain(int argc, wchar_t** argv) {
     if (!pending_admission_deadline_self_test) {
         Gdiplus::GdiplusShutdown(gdiplus_token);
         return 6;
+    }
+
+    if (path_security) {
+        const bool passed = run_path_authority_self_test(
+            argv[2], argv[3], argv[4]);
+        std::printf(
+            "path_authority_self_test unc_device=1 reparse=1 "
+            "swap_lock=1 status=%s\n",
+            passed ? "PASS" : "FAIL");
+        Gdiplus::GdiplusShutdown(gdiplus_token);
+        return passed ? 0 : 1;
     }
 
     if (still_only) {

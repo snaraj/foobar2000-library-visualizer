@@ -12,7 +12,7 @@ namespace samuel::library_visualizer::album_art_backdrop_policy {
 inline constexpr int percent_min = 0;
 inline constexpr int percent_max = 100;
 inline constexpr int default_blur_percent = 40;
-inline constexpr int default_opacity_percent = 50;
+inline constexpr int box_blur_passes = 3;
 inline constexpr std::uint32_t working_dimension = 768U;
 inline constexpr std::uint64_t working_pixels =
     768ULL * 768ULL;
@@ -21,6 +21,12 @@ inline constexpr std::size_t maximum_encoded_bytes =
 inline constexpr std::uint32_t maximum_source_edge = 16384U;
 inline constexpr std::uint64_t maximum_source_pixels =
     64U * 1024U * 1024U;
+// The decoded fallback is copied only from ArtworkCacheRuntime's bounded
+// render-class-0 resident. Keep the boundary explicit here so hostile or
+// accidentally unbucketed images fail closed before a large allocation.
+inline constexpr std::uint32_t maximum_decoded_capture_edge = 2048U;
+inline constexpr std::uint64_t maximum_decoded_capture_pixels =
+    2048ULL * 2048ULL;
 
 constexpr int normalize_percent(int value) noexcept {
     return value < percent_min
@@ -28,15 +34,120 @@ constexpr int normalize_percent(int value) noexcept {
                : value > percent_max ? percent_max : value;
 }
 
-constexpr float opacity(int percent) noexcept {
-    return static_cast<float>(normalize_percent(percent)) / 100.0F;
-}
-
 constexpr int blur_radius_pixels(int percent) noexcept {
     const int normalized = normalize_percent(percent);
     return normalized == 0
                ? 0
                : 1 + (normalized * 35 + 50) / 100;
+}
+
+enum class BlurOperation : std::uint8_t {
+    none,
+    box,
+    complete_diffusion,
+};
+
+struct BlurPlan final {
+    BlurOperation operation = BlurOperation::none;
+    int radius_pixels = 0;
+    int passes = 0;
+};
+
+// Keep every established 1-99% blur exactly stable. The 100% endpoint is an
+// explicit infinite-radius limit: one bounded average-color reduction followed
+// by one bounded fill. That removes all spatial detail with less worker work
+// than another three-pass 768-pixel box blur. Zero remains a true no-op.
+constexpr BlurPlan blur_plan(int percent) noexcept {
+    const int normalized = normalize_percent(percent);
+    if (normalized == 0) {
+        return {};
+    }
+    if (normalized == percent_max) {
+        return {BlurOperation::complete_diffusion, 0, 1};
+    }
+    return {
+        BlurOperation::box,
+        blur_radius_pixels(normalized),
+        box_blur_passes};
+}
+
+enum class PresentationMode : std::uint8_t {
+    prepared_derivative,
+    exact_resident,
+    uniform_mean,
+};
+
+constexpr PresentationMode presentation_mode(int percent) noexcept {
+    const auto operation = blur_plan(percent).operation;
+    return operation == BlurOperation::none
+               ? PresentationMode::exact_resident
+               : operation == BlurOperation::complete_diffusion
+                     ? PresentationMode::uniform_mean
+                     : PresentationMode::prepared_derivative;
+}
+
+enum class PreparationAction : std::uint8_t {
+    none,
+    request_encoded,
+    capture_pixels,
+    request_pixels,
+};
+
+// Encoded bytes are preferred but optional. A decoded snapshot is admitted
+// only after the caller's trailing navigation-settle gate. Both endpoints are
+// direct presentation modes and therefore schedule no derivative work.
+constexpr PreparationAction preparation_action(
+    int blur_percent,
+    bool exact_resident_available,
+    bool encoded_owner_available,
+    bool encoded_owner_failed,
+    bool pixel_owner_available,
+    bool pixel_capture_allowed,
+    bool pixel_owner_failed) noexcept {
+    if (presentation_mode(blur_percent) !=
+        PresentationMode::prepared_derivative) {
+        return PreparationAction::none;
+    }
+    if (encoded_owner_available && !encoded_owner_failed) {
+        return PreparationAction::request_encoded;
+    }
+    if (pixel_owner_available && !pixel_owner_failed) {
+        return PreparationAction::request_pixels;
+    }
+    if (exact_resident_available && pixel_capture_allowed &&
+        !pixel_owner_failed) {
+        return PreparationAction::capture_pixels;
+    }
+    return PreparationAction::none;
+}
+
+inline bool diffuse_argb_completely(
+    std::uint32_t* pixels,
+    std::size_t count) noexcept {
+    if (!pixels || count == 0U ||
+        static_cast<std::uint64_t>(count) > working_pixels) {
+        return false;
+    }
+
+    std::uint64_t alpha = 0U;
+    std::uint64_t red = 0U;
+    std::uint64_t green = 0U;
+    std::uint64_t blue = 0U;
+    for (std::size_t index = 0U; index < count; ++index) {
+        const auto pixel = pixels[index];
+        alpha += (pixel >> 24U) & 0xffU;
+        red += (pixel >> 16U) & 0xffU;
+        green += (pixel >> 8U) & 0xffU;
+        blue += pixel & 0xffU;
+    }
+    const auto divisor = static_cast<std::uint64_t>(count);
+    const auto average =
+        (static_cast<std::uint32_t>(alpha / divisor) << 24U) |
+        (static_cast<std::uint32_t>(red / divisor) << 16U) |
+        (static_cast<std::uint32_t>(green / divisor) << 8U) |
+        static_cast<std::uint32_t>(blue / divisor);
+    std::fill_n(pixels, count, average);
+    return true;
 }
 
 struct Key {

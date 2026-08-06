@@ -150,6 +150,17 @@ inline bool valid_media_path(std::wstring_view path) noexcept {
     if (path.empty() || path.size() > k_max_media_path_characters) {
         return false;
     }
+    const auto separator = [](wchar_t value) noexcept {
+        return value == L'\\' || value == L'/';
+    };
+    // Custom media is a local-file feature. Reject UNC and Win32/NT device
+    // namespaces lexically, before any filesystem API can resolve them and
+    // trigger remote authentication or device access.
+    if ((path.size() >= 2U && separator(path[0]) && separator(path[1])) ||
+        (path.size() >= 4U && separator(path[0]) &&
+         path[1] == L'?' && path[2] == L'?' && separator(path[3]))) {
+        return false;
+    }
     // Embedded NULs make classification and Win32 opening disagree. Control
     // characters cannot name a regular Windows file and are rejected too.
     for (const wchar_t character : path) {

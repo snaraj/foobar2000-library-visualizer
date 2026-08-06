@@ -29,6 +29,87 @@ if (-not $versionMatch.Success) {
     throw 'Could not read the declared component version from component.cpp.'
 }
 $declaredVersion = $versionMatch.Groups['version'].Value
+$releaseVersion = '0.3.2'
+if ($declaredVersion -cne $releaseVersion) {
+    throw "This release audit expects component version $releaseVersion; " +
+        "component.cpp declares $declaredVersion."
+}
+$readme = Join-Path $workspace 'README.md'
+$changelog = Join-Path $workspace 'CHANGELOG.md'
+$readmeText = Get-Content -LiteralPath $readme -Raw
+$changelogText = Get-Content -LiteralPath $changelog -Raw
+$escapedReleaseVersion = [regex]::Escape($releaseVersion)
+if ($readmeText -notmatch
+        "(?im)prerelease documentation for\s+$escapedReleaseVersion\b" -or
+    $changelogText -notmatch
+        "(?m)^##\s+$escapedReleaseVersion\b") {
+    throw 'component.cpp, README.md, and CHANGELOG.md must all identify release 0.3.2.'
+}
+$retiredCurrentUiLabels = @(
+    'CD Binder',
+    'Cover Flow',
+    'Collector Shelf',
+    'Spotlight',
+    'Smooth cover transitions',
+    'Smooth transitions',
+    'Artwork opacity',
+    'Album-art opacity',
+    'Backdrop opacity',
+    'Album material',
+    'Album-derived material',
+    'Hovered album title scroll delay'
+)
+$requiredCurrentUiLabels = @(
+    'Single Cover',
+    'Mosaic Wall',
+    'Album artwork',
+    'Custom image or video',
+    'Artwork blur',
+    'Glass strength',
+    'Tint',
+    'Dark overlay'
+    'Album cover size'
+    'Artwork frame'
+    'Border weight'
+    'Cast shadow'
+    'Columns'
+    'Title scroll delay'
+    'Play selected album from this track'
+    'Play selected album'
+    'foobar2000 actions...'
+    'LIBRARY REFRESH UNAVAILABLE'
+)
+$caseSensitiveCurrentUiLabels = @(
+    'foobar2000 actions...'
+)
+$currentUiSourceFiles = @(
+    (Join-Path $componentFolders[0].FullName 'library_visualizer_panel.cpp'),
+    (Join-Path $workspace 'src\shared\library_menu_policy.h')
+)
+$currentUiSourceText = ($currentUiSourceFiles | ForEach-Object {
+    Get-Content -LiteralPath $_ -Raw
+}) -join "`n"
+foreach ($label in $retiredCurrentUiLabels) {
+    $literalPattern = '(?i)(?:L|u8)?"[^"\r\n]*' +
+        [regex]::Escape($label) + '[^"\r\n]*"'
+    if ($currentUiSourceText -match $literalPattern) {
+        throw "Retired current-facing UI label remains in source: $label"
+    }
+}
+foreach ($label in $requiredCurrentUiLabels) {
+    $literalPattern = '(?i)(?:L|u8)?"[^"\r\n]*' +
+        [regex]::Escape($label) + '[^"\r\n]*"'
+    if ($currentUiSourceText -notmatch $literalPattern) {
+        throw "Required current-facing UI label is missing from source: $label"
+    }
+}
+foreach ($label in $caseSensitiveCurrentUiLabels) {
+    $literalPattern = '(?:L|u8)?"' +
+        [regex]::Escape($label) + '"'
+    if ($currentUiSourceText -notmatch $literalPattern) {
+        throw "Case-sensitive current-facing UI label is missing from source: $label"
+    }
+}
 $builtDll = Join-Path $workspace `
     "build\x64\$Configuration\$component\$component.dll"
 $package = Join-Path $workspace "packages\$component.fb2k-component"
@@ -59,14 +140,47 @@ try {
     if (-not (Test-Path -LiteralPath $dll)) {
         throw "The packaged DLL is missing: $expected"
     }
-    $binaryText = [System.Text.Encoding]::ASCII.GetString(
-        [System.IO.File]::ReadAllBytes($dll)
-    )
+    $dllBytes = [System.IO.File]::ReadAllBytes($dll)
+    $binaryText = [System.Text.Encoding]::ASCII.GetString($dllBytes)
+    $binaryUtf16Text = [System.Text.Encoding]::Unicode.GetString($dllBytes)
     if ($binaryText.IndexOf(
             $declaredVersion + [char]0,
             [System.StringComparison]::Ordinal) -lt 0) {
         throw "Packaged DLL does not embed the source-declared component " +
             "version $declaredVersion."
+    }
+    foreach ($label in $retiredCurrentUiLabels) {
+        $asciiFound = $binaryText.IndexOf(
+            $label,
+            [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        $utf16Found = $binaryUtf16Text.IndexOf(
+            $label,
+            [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        if ($asciiFound -or $utf16Found) {
+            throw "Packaged DLL contains retired current-facing UI label: $label"
+        }
+    }
+    foreach ($label in $requiredCurrentUiLabels) {
+        $asciiFound = $binaryText.IndexOf(
+            $label,
+            [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        $utf16Found = $binaryUtf16Text.IndexOf(
+            $label,
+            [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+        if (-not $asciiFound -and -not $utf16Found) {
+            throw "Packaged DLL is missing current-facing UI label: $label"
+        }
+    }
+    foreach ($label in $caseSensitiveCurrentUiLabels) {
+        $asciiFound = $binaryText.IndexOf(
+            $label,
+            [System.StringComparison]::Ordinal) -ge 0
+        $utf16Found = $binaryUtf16Text.IndexOf(
+            $label,
+            [System.StringComparison]::Ordinal) -ge 0
+        if (-not $asciiFound -and -not $utf16Found) {
+            throw "Packaged DLL is missing case-sensitive UI label: $label"
+        }
     }
     if (Test-Path -LiteralPath $builtDll) {
         $builtHash = (Get-FileHash -LiteralPath $builtDll -Algorithm SHA256).Hash
@@ -90,8 +204,28 @@ if (-not $dumpbin) {
 }
 
 $headers = & $dumpbin /headers $dll
-if (($headers -join "`n") -notmatch '8664 machine \(x64\)') {
+$headerText = $headers -join "`n"
+if ($headerText -notmatch '8664 machine \(x64\)') {
     throw 'The component DLL is not x64.'
+}
+$requiredPeProtections = @(
+    'High Entropy Virtual Addresses',
+    'Dynamic base',
+    'NX compatible'
+)
+foreach ($protection in $requiredPeProtections) {
+    if ($headerText -notmatch [regex]::Escape($protection)) {
+        throw "Packaged DLL is missing required PE protection: $protection"
+    }
+}
+$loadConfig = (& $dumpbin /loadconfig $dll) -join "`n"
+$securityCookie = [regex]::Match(
+    $loadConfig,
+    '(?im)^\s*(?<address>[0-9a-f]{16})\s+Security Cookie\s*$')
+if (-not $securityCookie.Success -or
+    [Convert]::ToUInt64(
+        $securityCookie.Groups['address'].Value, 16) -eq 0) {
+    throw 'Packaged DLL is missing a nonzero compiler security cookie.'
 }
 $exports = & $dumpbin /exports $dll
 if (($exports -join "`n") -notmatch 'foobar2000_get_interface') {
@@ -161,6 +295,8 @@ Write-Host "Audit passed: $component"
 Write-Host 'Architecture: x64'
 Write-Host 'Export: foobar2000_get_interface'
 Write-Host "Component version: $declaredVersion"
+Write-Host 'PE protections: high-entropy ASLR, dynamic base, DEP, and security cookie'
+Write-Host 'UI vocabulary: artwork sizing, frames, columns, title-scroll timing, and root foobar2000 actions present; retired labels absent'
 Write-Host "Package entry: $expected"
 Write-Host "SHA-256: $hash"
 }
