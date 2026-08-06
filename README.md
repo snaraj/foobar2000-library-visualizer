@@ -1,16 +1,29 @@
-# Music Library Visualizer
-
-**Prerelease documentation for 0.3.2**
+# Music Library Visualizer v0.3.3
 
 Music Library Visualizer is a native x64 **foobar2000 2.x Default UI**
-component for browsing a large media library as a virtualized album list with
-an artwork-led stage. It is deliberately a Windows/C++ component: no webview,
-scripting runtime, database, network service, or runtime download is used.
+component for browsing a large media library as an album list with enhanced functionality and costumization.
+
+![Music Library Navigation](docs/simple-navigation-behavior.gif)
+![Enhanced Configuration Options](docs/small-all-song-menus-expanded.gif)
+![Deep Background Costumization](docs/background-costumization.gif)
 
 Created and maintained by **Samuel Naranjo**
 ([snaranjohoyos@gmail.com](mailto:snaranjohoyos@gmail.com)).
-
 > Copyright (c) 2026 Samuel Naranjo <snaranjohoyos@gmail.com>
+
+## Table of contents & Technical Breakdowns
+
+- [In depth breakdown](#what-it-does)
+- [Artwork presentations](#artwork-presentations)
+- [Install](#install)
+- [Use the panel](#use-the-panel)
+  - [Keyboard and search](#keyboard-and-search)
+  - [Search and filtering](#search-and-filtering)
+  - [Follow modes](#follow-modes)
+  - [Context-menu configuration](#context-menu-configuration)
+- [Scale and responsiveness](#scale-and-responsiveness)
+- [Build from source](#build-from-source)
+- [License](#license)
 
 ## What it does
 
