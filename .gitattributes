@@ -11,4 +11,3 @@
 *.json text eol=lf
 *.fb2k-component binary
 *.lib binary
-docs/simple-navigation-behavior.gif filter=lfs diff=lfs merge=lfs -text
