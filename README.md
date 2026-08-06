@@ -12,6 +12,20 @@ Created and maintained by **Samuel Naranjo**
 
 > Copyright (c) 2026 Samuel Naranjo <snaranjohoyos@gmail.com>
 
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Artwork presentations](#artwork-presentations)
+- [Install](#install)
+- [Use the panel](#use-the-panel)
+  - [Keyboard and search](#keyboard-and-search)
+  - [Search and filtering](#search-and-filtering)
+  - [Follow modes](#follow-modes)
+  - [Context-menu configuration](#context-menu-configuration)
+- [Scale and responsiveness](#scale-and-responsiveness)
+- [Build from source](#build-from-source)
+- [License](#license)
+
 ## What it does
 
 - Displays a searchable album projection with artist, album, year, track-count,
